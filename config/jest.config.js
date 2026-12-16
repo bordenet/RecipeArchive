@@ -22,7 +22,7 @@ export default {
     "^.+\\.(m?js)$": "babel-jest",
   },
   transformIgnorePatterns: [
-    "node_modules/(?!(node-fetch|fetch-blob|formdata-polyfill|data-uri-to-buffer|@exodus/bytes|jsdom|parse5|entities|@asamuzakjp|@csstools|cssstyle|css-tree|nwsapi|rrweb-cssom|whatwg-url|tr46|w3c-xmlserializer|saxes|xml-name-validator|lru-cache|@bramus)/)"
+    "node_modules/(?!(node-fetch|fetch-blob|formdata-polyfill|data-uri-to-buffer|@exodus/bytes|jsdom|parse5|parse5-parser-stream|entities|@asamuzakjp|@csstools|cssstyle|css-tree|nwsapi|rrweb-cssom|whatwg-url|tr46|w3c-xmlserializer|saxes|xml-name-validator|lru-cache|@bramus|bcp-47|bcp-47-match|is-alphabetical|is-alphanumerical|is-decimal|character-entities)/)"
   ],
   extensionsToTreatAsEsm: [],
   moduleFileExtensions: ["ts", "tsx", "js", "jsx", "json", "node"],
