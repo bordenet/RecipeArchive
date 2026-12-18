@@ -9,7 +9,7 @@ echo "🧪 Running Go tests with coverage..."
 cd "$(dirname "$0")/../aws-backend/functions"
 
 # Find all directories with test files
-test_dirs=$(find . -name "*_test.go" -type f -exec dirname {} \; | sort -u)
+test_dirs=$(find . \( -path ./dist -o -path ./coverage \) -prune -o -name "*_test.go" -type f -exec dirname {} \; | sort -u)
 
 if [ -z "$test_dirs" ]; then
   echo "⚠️  No Go test files found"

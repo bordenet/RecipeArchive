@@ -122,3 +122,19 @@ test("tracked app and pinned CDK CLI synthesize the actual cloud assembly", () =
     fs.rmSync(directory, { force: true, recursive: true });
   }
 });
+
+test("restored diagnostic and registration functions receive the required configuration", () => {
+  const template = synthesized("prod");
+  function environment(logicalPrefix) {
+    const match = Object.entries(template.Resources).find(([key, resource]) =>
+      key.startsWith(logicalPrefix) && resource.Type === "AWS::Lambda::Function");
+    assert.ok(match, logicalPrefix);
+    return match[1].Properties.Environment.Variables;
+  }
+  assert.ok(environment("FlutterConsoleDiagnosticsFunction").S3_STORAGE_BUCKET);
+  assert.equal(environment("DiagnosticProcessorFunction").ADMIN_EMAIL, "admin@example.com");
+  assert.ok(environment("DiagnosticProcessorFunction").S3_FAILED_PARSING_BUCKET);
+  assert.deepEqual(environment("RegistrationHandlerFunction").S3_RECIPE_STORAGE_BUCKET,
+    environment("InvitationManagerFunction").S3_RECIPE_STORAGE_BUCKET);
+  assert.ok(environment("RegistrationHandlerFunction").COGNITO_USER_POOL_ID);
+});

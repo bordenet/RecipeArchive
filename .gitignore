@@ -122,8 +122,6 @@ extensions/safari/dist/
 aws-backend/node_modules/
 aws-backend/infrastructure/node_modules/
 aws-backend/functions/*/node_modules/
-aws-backend/functions/registration-handler/
-aws-backend/functions/diagnostic-processor/
 
 # Playwright
 playwright-report
@@ -189,6 +187,7 @@ aws-backend/functions/background-normalizer/background-normalizer
 aws-backend/functions/backup/backup
 aws-backend/functions/content-normalizer/content-normalizer
 aws-backend/functions/diagnostic-processor/diagnostic-processor
+aws-backend/functions/flutter-console-diagnostics/flutter-console-diagnostics
 aws-backend/functions/diagnostics/diagnostics
 aws-backend/functions/health/health
 aws-backend/functions/image-upload/image-upload
@@ -214,8 +213,6 @@ recipe_archive/.dart_tool/
 recipe_archive/build/
 recipe_archive/ios/builds/
 recipe_archive/android/builds/
-aws-backend/functions/flutter-console-diagnostics/
-aws-backend/functions/flutter-console-diagnostics/*
 recipe_archive/linux/
 recipe_archive/linux/*
 recipe_archive/macos/

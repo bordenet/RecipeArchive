@@ -13,6 +13,7 @@ import (
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/google/uuid"
 
 	"recipe-archive/utils"
@@ -33,7 +34,12 @@ func handler(ctx context.Context, request events.APIGatewayProxyRequest) (events
 		})
 	}
 
-	logger.Info("S3 Invitation Manager invoked", "method", request.HTTPMethod, "path", request.Path)
+	// This is the single public route explicitly defined by API Gateway.
+	if request.HTTPMethod == http.MethodGet && request.Resource == "/admin/invitations/status/{token}" {
+		return publicInvitationStatus(ctx, request.PathParameters["token"], time.Now(), getInvitationByToken)
+	}
+
+	logger.Info("S3 Invitation Manager invoked", "method", request.HTTPMethod, "resource", request.Resource)
 
 	// Handle CORS preflight requests
 	if request.HTTPMethod == "OPTIONS" {
@@ -99,7 +105,6 @@ func handler(ctx context.Context, request events.APIGatewayProxyRequest) (events
 			pathParts := strings.Split(request.Path, "/")
 			if len(pathParts) >= 4 && pathParts[len(pathParts)-2] == "invitations" {
 				token := pathParts[len(pathParts)-1]
-				logger.Info("Extracted token from path", "value", token)
 				return revokeInvitation(ctx, token, adminUserID)
 			}
 			logger.Error("invalid DELETE path format", "path", request.Path)
@@ -229,7 +234,7 @@ func createInvitation(ctx context.Context, request events.APIGatewayProxyRequest
 		Metadata:  req.Metadata,
 	}
 
-	logger.Info("Creating invitation", "ID", tokenID, "email", req.Email, "token", token)
+	logger.Info("Creating invitation", "ID", tokenID)
 
 	// Store main invitation record in S3
 	if err := putJSONToS3(ctx, fmt.Sprintf("invitations/tokens/%s.json", tokenID), invitation); err != nil {
@@ -313,8 +318,32 @@ func listInvitations(ctx context.Context, adminUserID string) (events.APIGateway
 	return utils.NewAPIResponse(http.StatusOK, response)
 }
 
+// publicInvitationStatus returns only the fields used by the invitation screen.
+// The cryptographically random invitation token is the bearer credential for this route.
+func publicInvitationStatus(ctx context.Context, token string, now time.Time, lookup func(context.Context, string) (*InvitationToken, error)) (events.APIGatewayProxyResponse, error) {
+	decoded, err := hex.DecodeString(token)
+	if err != nil || len(decoded) != 32 {
+		return utils.NewErrorResponse("NOT_FOUND", "Invalid invitation", http.StatusNotFound, nil, "")
+	}
+	invitation, err := lookup(ctx, token)
+	if err != nil || invitation == nil {
+		return utils.NewErrorResponse("NOT_FOUND", "Invalid invitation", http.StatusNotFound, nil, "")
+	}
+	if invitation.ExpiresAt <= now.Unix() {
+		return utils.NewErrorResponse("EXPIRED", "This invitation has expired", http.StatusGone, nil, "")
+	}
+	if invitation.Status != "pending" {
+		return utils.NewErrorResponse("UNAVAILABLE", "This invitation is no longer available", http.StatusConflict, nil, "")
+	}
+	response, err := utils.NewAPIResponse(http.StatusOK, map[string]any{
+		"valid": true, "email": invitation.Email, "expiresAt": invitation.ExpiresAt, "status": invitation.Status,
+	})
+	response.Headers["Cache-Control"] = "no-store"
+	return response, err
+}
+
 func getInvitation(ctx context.Context, token string) (events.APIGatewayProxyResponse, error) {
-	logger.Info("Getting invitation by token", "value", token)
+	logger.Info("Getting invitation")
 
 	invitation, err := getInvitationByToken(ctx, token)
 	if err != nil {
@@ -354,7 +383,7 @@ func getInvitation(ctx context.Context, token string) (events.APIGatewayProxyRes
 }
 
 func revokeInvitation(ctx context.Context, token, adminUserID string) (events.APIGatewayProxyResponse, error) {
-	logger.Info("deleting invitation with token", "token", token, "adminUserID", adminUserID)
+	logger.Info("deleting invitation", "adminUserID", adminUserID)
 
 	// Find invitation by token
 	invitation, err := getInvitationByToken(ctx, token)
@@ -379,7 +408,7 @@ func revokeInvitation(ctx context.Context, token, adminUserID string) (events.AP
 	}
 
 	// Delete invitation from S3 completely
-	if err := deleteFromS3(ctx, fmt.Sprintf("invitations/tokens/%s.json", invitation.ID)); err != nil {
+	if err := deleteInvitationRecord(ctx, s3Client, aws.String(utils.GetS3BucketName()), invitation); err != nil {
 		logger.Error("Failed to delete invitation from S3", "error", err)
 		return utils.NewAPIResponse(http.StatusInternalServerError, map[string]interface{}{
 			"error": map[string]interface{}{
