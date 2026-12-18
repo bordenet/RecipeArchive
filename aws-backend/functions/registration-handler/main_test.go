@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider"
 	cognito "github.com/aws/aws-sdk-go-v2/service/cognitoidentityprovider/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 )
 
@@ -27,11 +28,23 @@ type fakeStore struct {
 	body            string
 	version, writes int
 	conflict        bool
+	indexBody       string
+	indexError      error
+	noETag          bool
 }
 
 func (f *fakeStore) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
 	if *in.Key == "invitations/tokens/index.json" {
+		if f.indexError != nil {
+			return nil, f.indexError
+		}
+		if f.indexBody != "" {
+			return &s3.GetObjectOutput{Body: io.NopCloser(strings.NewReader(f.indexBody))}, nil
+		}
 		return &s3.GetObjectOutput{Body: io.NopCloser(strings.NewReader(`{"active":["` + id + `"]}`))}, nil
+	}
+	if f.noETag {
+		return &s3.GetObjectOutput{Body: io.NopCloser(strings.NewReader(f.body))}, nil
 	}
 	return &s3.GetObjectOutput{Body: io.NopCloser(strings.NewReader(f.body)), ETag: aws.String(fmt.Sprint(f.version))}, nil
 }
@@ -57,6 +70,7 @@ func (f *fakeStore) status() string {
 type fakePool struct {
 	creates, sets     int
 	createErr, setErr error
+	createdUser       *cognito.UserType
 }
 
 func (p *fakePool) AdminCreateUser(_ context.Context, in *cognitoidentityprovider.AdminCreateUserInput, opts ...func(*cognitoidentityprovider.Options)) (*cognitoidentityprovider.AdminCreateUserOutput, error) {
@@ -73,6 +87,9 @@ func (p *fakePool) AdminCreateUser(_ context.Context, in *cognitoidentityprovide
 	}
 	if p.createErr != nil {
 		return nil, p.createErr
+	}
+	if p.createdUser != nil {
+		return &cognitoidentityprovider.AdminCreateUserOutput{User: p.createdUser}, nil
 	}
 	return &cognitoidentityprovider.AdminCreateUserOutput{User: &cognito.UserType{Username: in.Username, Attributes: []cognito.AttributeType{{Name: aws.String("sub"), Value: aws.String("new-sub")}}}}, nil
 }
@@ -145,6 +162,45 @@ func TestRegistrationRejectsInvalidRequestsWithoutProviderCalls(t *testing.T) {
 		response, err := r.handle(context.Background(), events.APIGatewayProxyRequest{HTTPMethod: tc.method, Body: tc.body, IsBase64Encoded: tc.encoded})
 		if err != nil || response.StatusCode != tc.status {
 			t.Fatalf("method=%s expected=%d response=%+v err=%v", tc.method, tc.status, response, err)
+		}
+	}
+}
+
+func TestRegistrationFailsClosedOnCorruptOrUnavailableInvitationState(t *testing.T) {
+	valid := fmt.Sprintf(`{"id":%q,"token":%q,"email":"a@example.org","status":"pending","expiresAt":100}`, id, token)
+	for _, tc := range []struct {
+		name   string
+		store  fakeStore
+		status int
+	}{
+		{"missing index", fakeStore{indexError: &s3types.NoSuchKey{}}, 401},
+		{"index read denied", fakeStore{indexError: errors.New("denied")}, 503},
+		{"malformed index", fakeStore{indexBody: "bad-json"}, 503},
+		{"invalid index entry", fakeStore{indexBody: `{"active":["../unsafe"]}`}, 503},
+		{"corrupt record", fakeStore{body: "bad-json"}, 503},
+		{"missing ETag", fakeStore{body: valid, noETag: true}, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := &fakePool{}
+			r := registrar{&tc.store, pool, "bucket", "pool", func() time.Time { return time.Unix(5, 0) }}
+			body, _ := json.Marshal(registrationRequest{Token: token, Email: "a@example.org", Password: "TestPass1"})
+			resp, _ := r.handle(context.Background(), events.APIGatewayProxyRequest{HTTPMethod: "POST", Body: string(body)})
+			if resp.StatusCode != tc.status || pool.creates != 0 || tc.store.writes != 0 {
+				t.Fatal(resp, pool, &tc.store)
+			}
+		})
+	}
+}
+
+func TestRegistrationNeverResetsUnexpectedUser(t *testing.T) {
+	for _, user := range []*cognito.UserType{{Username: aws.String("different")}, {Username: aws.String("invite-" + id)}} {
+		store := &fakeStore{body: fmt.Sprintf(`{"id":%q,"token":%q,"email":"a@example.org","status":"pending","expiresAt":100}`, id, token), version: 1}
+		pool := &fakePool{createdUser: user}
+		r := registrar{store, pool, "bucket", "pool", func() time.Time { return time.Unix(5, 0) }}
+		body, _ := json.Marshal(registrationRequest{Token: token, Email: "a@example.org", Password: "TestPass1"})
+		resp, _ := r.handle(context.Background(), events.APIGatewayProxyRequest{HTTPMethod: "POST", Body: string(body)})
+		if resp.StatusCode != 503 || pool.creates != 1 || pool.sets != 0 || store.status() != "registering" {
+			t.Fatal(resp, pool, store)
 		}
 	}
 }
