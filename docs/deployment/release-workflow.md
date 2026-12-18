@@ -20,7 +20,7 @@ For existing stacks, inspect actual bucket lifecycle, versioning, backups and re
 
 ## Build and release Lambda code
 
-Build from a clean reviewed Git revision. Artifacts go to `aws-backend/functions/dist` with manifests and content-addressed copies. The builder compiles the whole Go package for the Lambda architecture in a credentialless subprocess.
+Build from a clean reviewed Git revision. The Lambda Makefile delegates build, clean and infrastructure preview to these guarded commands and retains rollback artifacts. Artifacts go to `aws-backend/functions/dist` with manifests and content-addressed copies. The builder compiles the whole Go package for the Lambda architecture in a credentialless subprocess.
 
 ```sh
 ./scripts/aws/build-packages.sh --list
@@ -79,7 +79,7 @@ The checked-in CDK app consumes verified Lambda ZIP artifacts. Some historical C
 
 ## Build and release the web application
 
-Build from a clean committed revision using a separate public configuration JSON file. Include these target and client fields with their reviewed values:
+Build from the selected committed revision using a separate public dotenv file with literal `KEY=value` lines. Include these target and client fields with their reviewed values:
 
 - `AWS_ACCOUNT_ID`, `AWS_REGION`, `DEPLOY_ROLE_ARN`, `DEPLOY_ENVIRONMENT`
 - `S3_WEB_APP_BUCKET`, `S3_RECIPE_STORAGE_BUCKET`, `CLOUDFRONT_DISTRIBUTION_ID`, `CLOUDFRONT_URL`
@@ -87,8 +87,10 @@ Build from a clean committed revision using a separate public configuration JSON
 
 Never copy a private dotenv or credential file into the Flutter build. `CLOUDFRONT_URL` and `WEB_APP_URL` identify the same HTTPS origin. The build emits a release directory, content manifest and SHA-256. Browser extensions are packaged locally alongside the web assets.
 
+Select the Flutter 3.50.0 / Dart 3.14.0 SDK declared in [`recipe_archive/toolchain.json`](../../recipe_archive/toolchain.json), using the [official Flutter SDK archive](https://docs.flutter.dev/install/archive). Put that SDK's `bin` directory first on the build PATH. The release builder checks both versions from the archived source before installing dependencies. Standalone extension packaging does not require Flutter.
+
 ```sh
-./scripts/web/deploy.sh --build --client-config /private/path/public-client.json --output /private/path/web-release
+./scripts/web/deploy.sh --build --client-config /private/path/public-client.env --output /private/path/web-release
 ./scripts/web/deploy.sh --inspect
 # Use reviewed ETags from inspection when either existing pointer is present.
 ./scripts/web/deploy.sh --check /private/path/web-release --sha256 REVIEWED_SHA256 \

@@ -3,29 +3,16 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/chromedp/cdproto/network"
+	"github.com/bordenet/recipe-archive/tools/internal/browsercookies"
 	"github.com/chromedp/chromedp"
 	"github.com/sirupsen/logrus"
 )
-
-// Cookie represents a browser cookie
-type Cookie struct {
-	Name     string  `json:"name"`
-	Value    string  `json:"value"`
-	Domain   string  `json:"domain"`
-	Path     string  `json:"path"`
-	Expires  float64 `json:"expires,omitempty"`
-	HTTPOnly bool    `json:"httpOnly"`
-	Secure   bool    `json:"secure"`
-	SameSite string  `json:"sameSite,omitempty"`
-}
 
 // AuthResult represents the authentication check result
 type AuthResult struct {
@@ -48,7 +35,7 @@ func main() {
 		logrus.Fatalf("Failed to find project root: %v", err)
 	}
 
-	cookiesFile := filepath.Join(projectRoot, "config", "wapost-subscription-cookies.json")
+	cookiesFile := browsercookies.Path(projectRoot)
 
 	fmt.Println("🔐 Washington Post Cookie Capture (Go Edition)")
 	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -65,10 +52,6 @@ func main() {
 	defer cancel()
 
 	ctx, cancel := chromedp.NewContext(allocCtx)
-	defer cancel()
-
-	// Set timeout
-	ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
 	err = captureWashingtonPostCookies(ctx, cookiesFile)
@@ -88,11 +71,16 @@ func main() {
 func captureWashingtonPostCookies(ctx context.Context, cookiesFile string) error {
 	logrus.Info("🌐 Opening Washington Post login page...")
 
-	// Navigate to login page
-	err := chromedp.Run(ctx,
+	// Start the browser on the parent context so manual sign-in has no action timeout.
+	if err := chromedp.Do(ctx); err != nil {
+		return fmt.Errorf("failed to start Chrome: %w", err)
+	}
+	loginCtx, cancelLogin := context.WithTimeout(ctx, 2*time.Minute)
+	err := chromedp.Do(loginCtx,
 		chromedp.Navigate("https://www.washingtonpost.com/subscribe/signin/"),
-		chromedp.WaitVisible("body", chromedp.ByQuery),
+		chromedp.WaitVisible(chromedp.CSS("body")),
 	)
+	cancelLogin()
 	if err != nil {
 		return fmt.Errorf("failed to navigate to login page: %w", err)
 	}
@@ -115,13 +103,18 @@ func captureWashingtonPostCookies(ctx context.Context, cookiesFile string) error
 
 	// Navigate to a test recipe page
 	testURL := "https://www.washingtonpost.com/recipes/chili-oil-noodles-steamed-bok-choy/"
-	var authResult AuthResult
+	checkCtx, cancelCheck := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancelCheck()
 
-	err = chromedp.Run(ctx,
+	err = chromedp.Do(checkCtx,
 		chromedp.Navigate(testURL),
-		chromedp.WaitVisible("body", chromedp.ByQuery),
+		chromedp.WaitVisible(chromedp.CSS("body")),
 		chromedp.Sleep(2*time.Second),
-		chromedp.Evaluate(`(() => {
+	)
+	if err != nil {
+		return fmt.Errorf("failed to load authentication test page: %w", err)
+	}
+	authResult, err := chromedp.Run(checkCtx, chromedp.Evaluate[AuthResult](`(() => {
 			const content = document.body.textContent.toLowerCase();
 			const paywall = content.includes('subscribe') && content.includes('already a subscriber');
 			const authenticated = content.includes('ingredients') || content.includes('instructions') || content.includes('recipe');
@@ -132,8 +125,7 @@ func captureWashingtonPostCookies(ctx context.Context, cookiesFile string) error
 				title: document.title,
 				url: window.location.href
 			};
-		})()`, &authResult),
-	)
+		})()`))
 	if err != nil {
 		return fmt.Errorf("failed to check authentication: %w", err)
 	}
@@ -146,42 +138,14 @@ func captureWashingtonPostCookies(ctx context.Context, cookiesFile string) error
 	if authResult.HasRecipeContent && !authResult.HasPaywall {
 		logrus.Info("✅ Successfully authenticated! Saving cookies...")
 
-		// Get all cookies
-		var cookies []*Cookie
-		err = chromedp.Run(ctx,
-			chromedp.ActionFunc(func(ctx context.Context) error {
-				chromeCookies, err := network.GetCookies().Do(ctx)
-				if err != nil {
-					return err
-				}
-
-				for _, cookie := range chromeCookies {
-					cookies = append(cookies, &Cookie{
-						Name:     cookie.Name,
-						Value:    cookie.Value,
-						Domain:   cookie.Domain,
-						Path:     cookie.Path,
-						Expires:  cookie.Expires,
-						HTTPOnly: cookie.HTTPOnly,
-						Secure:   cookie.Secure,
-						SameSite: cookie.SameSite.String(),
-					})
-				}
-				return nil
-			}),
-		)
+		cookies, err := browsercookies.Capture(checkCtx, testURL)
 		if err != nil {
-			return fmt.Errorf("failed to get cookies: %w", err)
+			return err
 		}
-
-		// Save cookies to file
-		cookiesJSON, err := json.MarshalIndent(cookies, "", "  ")
-		if err != nil {
-			return fmt.Errorf("failed to marshal cookies: %w", err)
+		if len(cookies) == 0 {
+			return fmt.Errorf("no cookies were available for the authenticated page")
 		}
-
-		err = os.WriteFile(cookiesFile, cookiesJSON, 0644)
-		if err != nil {
+		if err := browsercookies.Save(cookiesFile, cookies); err != nil {
 			return fmt.Errorf("failed to write cookies file: %w", err)
 		}
 
@@ -189,7 +153,7 @@ func captureWashingtonPostCookies(ctx context.Context, cookiesFile string) error
 		fmt.Println("🎉 Cookie capture complete! You can now run automated tests.")
 
 		// Show important cookies (without values for security)
-		importantCookies := make([]*Cookie, 0)
+		importantCookies := make([]browsercookies.Cookie, 0)
 		for _, cookie := range cookies {
 			if strings.Contains(cookie.Name, "wp_") ||
 				strings.Contains(cookie.Name, "session") ||

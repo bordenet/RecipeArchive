@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bordenet/recipe-archive/tools/internal/browsercookies"
 	"github.com/chromedp/chromedp"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -27,18 +28,6 @@ type Recipe struct {
 	TotalTime    string   `json:"totalTime,omitempty"`
 	Source       string   `json:"source"`
 	URL          string   `json:"url"`
-}
-
-// Cookie represents a browser cookie for loading saved authentication
-type Cookie struct {
-	Name     string  `json:"name"`
-	Value    string  `json:"value"`
-	Domain   string  `json:"domain"`
-	Path     string  `json:"path"`
-	Expires  float64 `json:"expires,omitempty"`
-	HTTPOnly bool    `json:"httpOnly"`
-	Secure   bool    `json:"secure"`
-	SameSite string  `json:"sameSite,omitempty"`
 }
 
 var extractCmd = &cobra.Command{
@@ -67,8 +56,8 @@ Examples:
 
 		// Determine if we need authentication cookies based on URL
 		var cookiesFile string
-		if strings.Contains(testURL, "washingtonpost.com") {
-			cookiesFile = filepath.Join(projectRoot, "dev-tools", "wapost-subscription-cookies.json")
+		if browsercookies.IsWashingtonPost(testURL) {
+			cookiesFile = browsercookies.Path(projectRoot)
 		}
 
 		fmt.Printf("🧪 Extracting Recipe: %s\n", testURL)
@@ -392,9 +381,9 @@ func testSingleRecipeExtraction(testURL string) error {
 	// Navigate to recipe page
 	fmt.Printf("🌐 Loading recipe page: %s\n", testURL)
 	waitTime := time.Duration(config.Extraction.WaitTime) * time.Second
-	err := chromedp.Run(ctx,
+	err := chromedp.Do(ctx,
 		chromedp.Navigate(testURL),
-		chromedp.WaitVisible("body", chromedp.ByQuery),
+		chromedp.WaitVisible(chromedp.CSS("body")),
 		chromedp.Sleep(waitTime), // Use configured wait time
 	)
 	if err != nil {
@@ -405,7 +394,6 @@ func testSingleRecipeExtraction(testURL string) error {
 
 	// Inject content script and extract recipe
 	fmt.Println("🔍 Injecting browser extension logic and extracting recipe...")
-	var recipe Recipe
 
 	// Create a standalone extraction script that doesn't depend on chrome.runtime
 	extractionCode := `
@@ -576,9 +564,7 @@ func testSingleRecipeExtraction(testURL string) error {
 		})();
 	`
 
-	err = chromedp.Run(ctx,
-		chromedp.Evaluate(extractionCode, &recipe),
-	)
+	recipe, err := chromedp.Run(ctx, chromedp.Evaluate[Recipe](extractionCode))
 	if err != nil {
 		return fmt.Errorf("failed to extract recipe data: %w", err)
 	}

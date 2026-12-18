@@ -40,7 +40,7 @@ jobs:
           npm --prefix aws-backend/infrastructure run build
           npm --prefix aws-backend/infrastructure test
           (cd tools/monorepo-validator-go && go test -run '^TestDeploymentInfrastructureRequiresEveryReadback$')
-          (cd tools && go test cmd/recipe-cli/deployment.go cmd/recipe-cli/deployment_test.go)
+          (cd tools && go test ./cmd/... ./internal/browsercookies)
 
       - name: CRITICAL - Test All Go Modules Build
         run: |
