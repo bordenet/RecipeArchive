@@ -74,6 +74,27 @@ else:
         self.assertIn('--apply ARN', result.stdout)
         self.assertFalse(self.log.exists())
 
+    def test_legacy_makefile_routes_build_clean_and_preview_through_canonical_scripts(self):
+        fixture = self.directory / 'make-repo'
+        functions = fixture / 'aws-backend/functions'
+        functions.mkdir(parents=True)
+        scripts = fixture / 'scripts/aws'
+        scripts.mkdir(parents=True)
+        shutil.copy(ROOT / 'aws-backend/functions/Makefile', functions / 'Makefile')
+        log = fixture / 'commands'
+        for name in ['build-packages.sh', 'deploy-infrastructure.sh']:
+            child = scripts / name
+            child.write_text('#!/bin/bash\n' + f'printf "%s:%s\\n" "{name}" "$*" >> "$MAKE_TEST_LOG"\n')
+            child.chmod(0o755)
+        archived = functions / 'dist/releases/retained.zip'
+        archived.parent.mkdir(parents=True)
+        archived.write_text('retained fixture')
+        result = subprocess.run(['make', 'build', 'package', 'clean', 'deploy'], cwd=functions,
+                                env={**self.env, 'MAKE_TEST_LOG': str(log)}, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(log.read_text().splitlines(), ['build-packages.sh:--all', 'build-packages.sh:--clean', 'deploy-infrastructure.sh:--diff'])
+        self.assertTrue(archived.exists())
+
     def test_all_help_without_environment_does_not_touch_provider(self):
         result = self.run_script('scripts/aws/all.sh', '--help', env={'PATH': self.env['PATH'], 'HOME': self.env['HOME']})
         self.assertEqual(result.returncode, 0, result.stderr)

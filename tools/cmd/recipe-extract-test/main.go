@@ -6,10 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
-	"github.com/chromedp/cdproto/network"
+	"github.com/bordenet/recipe-archive/tools/internal/browsercookies"
 	"github.com/chromedp/chromedp"
 	"github.com/sirupsen/logrus"
 )
@@ -26,18 +25,6 @@ type Recipe struct {
 	TotalTime    string   `json:"totalTime,omitempty"`
 	Source       string   `json:"source"`
 	URL          string   `json:"url"`
-}
-
-// Cookie represents a browser cookie for loading saved authentication
-type Cookie struct {
-	Name     string  `json:"name"`
-	Value    string  `json:"value"`
-	Domain   string  `json:"domain"`
-	Path     string  `json:"path"`
-	Expires  float64 `json:"expires,omitempty"`
-	HTTPOnly bool    `json:"httpOnly"`
-	Secure   bool    `json:"secure"`
-	SameSite string  `json:"sameSite,omitempty"`
 }
 
 func main() {
@@ -63,8 +50,8 @@ func main() {
 
 	// Determine if we need authentication cookies based on URL
 	var cookiesFile string
-	if strings.Contains(testURL, "washingtonpost.com") {
-		cookiesFile = filepath.Join(projectRoot, "dev-tools", "wapost-subscription-cookies.json")
+	if browsercookies.IsWashingtonPost(testURL) {
+		cookiesFile = browsercookies.Path(projectRoot)
 	}
 
 	fmt.Printf("🧪 Testing Recipe Extraction (Go Edition): %s\n", testURL)
@@ -95,51 +82,25 @@ func testRecipeExtraction(cookiesFile, testURL string) error {
 
 	var err error
 
-	// Load saved cookies if needed
-	var cookies []Cookie
+	// Restore only cookies applicable to the authenticated browser profile.
 	if cookiesFile != "" {
-		logrus.Info("🔄 Loading authentication cookies...")
-		cookiesData, err := os.ReadFile(cookiesFile)
+		cookies, err := browsercookies.Read(cookiesFile)
 		if err != nil {
-			return fmt.Errorf("failed to read cookies file %s: %w", cookiesFile, err)
+			return err
 		}
-
-		err = json.Unmarshal(cookiesData, &cookies)
-		if err != nil {
-			return fmt.Errorf("failed to parse cookies: %w", err)
+		if err := browsercookies.Restore(ctx, cookies); err != nil {
+			return err
 		}
-
-		// Set cookies in browser context
-		err = chromedp.Run(ctx,
-			chromedp.ActionFunc(func(ctx context.Context) error {
-				for _, cookie := range cookies {
-					err := network.SetCookie(cookie.Name, cookie.Value).
-						WithDomain(cookie.Domain).
-						WithPath(cookie.Path).
-						WithHTTPOnly(cookie.HTTPOnly).
-						WithSecure(cookie.Secure).
-						Do(ctx)
-					if err != nil {
-						logrus.Warnf("Failed to set cookie %s: %v", cookie.Name, err)
-					}
-				}
-				return nil
-			}),
-		)
-		if err != nil {
-			return fmt.Errorf("failed to set cookies: %w", err)
-		}
-
-		fmt.Printf("✅ Loaded %d cookies\n", len(cookies))
+		fmt.Println("✅ Saved authentication cookies restored")
 	} else {
 		fmt.Println("ℹ️  No authentication cookies needed for this site")
 	}
 
 	// Navigate to recipe page
 	fmt.Printf("\n🌐 Loading recipe: %s\n", testURL)
-	err = chromedp.Run(ctx,
+	err = chromedp.Do(ctx,
 		chromedp.Navigate(testURL),
-		chromedp.WaitVisible("body", chromedp.ByQuery),
+		chromedp.WaitVisible(chromedp.CSS("body")),
 		chromedp.Sleep(3*time.Second),
 	)
 	if err != nil {
@@ -148,10 +109,9 @@ func testRecipeExtraction(cookiesFile, testURL string) error {
 
 	// Extract recipe data using same logic as browser extension
 	fmt.Println("\n🔍 Extracting recipe data...")
-	var recipe Recipe
 
-	err = chromedp.Run(ctx,
-		chromedp.Evaluate(`(() => {
+	recipe, err := chromedp.Run(ctx,
+		chromedp.Evaluate[Recipe](`(() => {
 			// Debug: Log what's on the page
 			console.log('Page title:', document.title);
 			console.log('JSON-LD scripts found:', document.querySelectorAll('script[type="application/ld+json"]').length);
@@ -259,7 +219,7 @@ func testRecipeExtraction(cookiesFile, testURL string) error {
 			if (recipe.recipeYield) result.servingSize = recipe.recipeYield.toString();
 
 			return result;
-		})()`, &recipe),
+		})()`),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to extract recipe data: %w", err)

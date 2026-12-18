@@ -87,9 +87,9 @@ func testSingleRecipe(testURL string) error {
 
 	// Navigate to recipe page
 	fmt.Printf("🌐 Loading recipe page: %s\n", testURL)
-	err := chromedp.Run(ctx,
+	err := chromedp.Do(ctx,
 		chromedp.Navigate(testURL),
-		chromedp.WaitVisible("body", chromedp.ByQuery),
+		chromedp.WaitVisible(chromedp.CSS("body")),
 		chromedp.Sleep(5*time.Second), // Wait for content to stabilize
 	)
 	if err != nil {
@@ -100,7 +100,6 @@ func testSingleRecipe(testURL string) error {
 
 	// Inject content script and extract recipe
 	fmt.Println("🔍 Injecting browser extension logic and extracting recipe...")
-	var recipe Recipe
 
 	// Create a standalone extraction script that doesn't depend on chrome.runtime
 	extractionCode := `
@@ -272,9 +271,7 @@ func testSingleRecipe(testURL string) error {
 		})();
 	`
 
-	err = chromedp.Run(ctx,
-		chromedp.Evaluate(extractionCode, &recipe),
-	)
+	recipe, err := chromedp.Run(ctx, chromedp.Evaluate[Recipe](extractionCode))
 	if err != nil {
 		return fmt.Errorf("failed to extract recipe data: %w", err)
 	}

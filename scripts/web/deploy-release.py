@@ -148,8 +148,23 @@ def package_extensions(source, destination, config, release_id):
                                                            'extensions': versions}))
 
 
+def verify_flutter_toolchain(source, build_env):
+    pinned = json.loads((source / 'recipe_archive/toolchain.json').read_text())
+    expected = f'Flutter {pinned["flutter"]} / Dart {pinned["dart"]}'
+    result = subprocess.run(['flutter', '--version', '--machine'], cwd=source / 'recipe_archive',
+                            env=build_env, capture_output=True, text=True, timeout=60)
+    require(result.returncode == 0, f'Could not read the pinned build toolchain. Require {expected}.')
+    try:
+        installed = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise ReleaseError(f'Flutter version output unavailable. Require {expected}.') from error
+    actual = f'Flutter {installed.get("frameworkVersion")} / Dart {installed.get("dartSdkVersion")}'
+    require(actual == expected, f'Build requires {expected}; found {actual}. Select the pinned SDK before building.')
+    print(f'Verified build toolchain: {expected}')
+
+
 @contextmanager
-def build_source(client):
+def build_source(client, *, needs_flutter=False):
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     with tempfile.TemporaryDirectory(prefix='recipearchive-web-build-') as temp:
         work = Path(temp)
@@ -169,6 +184,8 @@ def build_source(client):
         build_home.mkdir()
         build_env = {'PATH': os.environ['PATH'], 'HOME': str(build_home), 'TMPDIR': str(work),
                      'LANG': 'C', 'CI': 'true', 'AWS_EC2_METADATA_DISABLED': 'true', 'HUSKY': '0'}
+        if needs_flutter:
+            verify_flutter_toolchain(source, build_env)
         # Flutter embeds its .env asset, and the extension builder substitutes dotenv values
         # into client JS. Only the explicitly allowlisted public configuration travels there.
         public_env = ''.join(f'{key}={value}\n' for key, value in client.items())
@@ -184,7 +201,7 @@ def build_release(config_file, output):
     release_id = uuid.uuid4().hex
     output = output or ROOT / 'dist/web-releases' / release_id
     require(not output.exists(), 'Release output already exists')
-    with build_source(client) as (work, source, build_env, commit):
+    with build_source(client, needs_flutter=True) as (work, source, build_env, commit):
         app = source / 'recipe_archive'
         subprocess.run(['flutter', 'pub', 'get', '--enforce-lockfile'], cwd=app, env=build_env, check=True, timeout=600)
         subprocess.run(['flutter', 'build', 'web', '--release', '--no-pub', '--no-tree-shake-icons',

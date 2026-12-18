@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/bordenet/recipe-archive/tools/internal/browsercookies"
 )
 
 func TestFindProjectRoot(t *testing.T) {
@@ -36,7 +38,7 @@ func TestCookieFilePathGeneration(t *testing.T) {
 	}
 
 	expected := filepath.Join(root, "config", "wapost-subscription-cookies.json")
-	cookiesFile := filepath.Join(root, "config", "wapost-subscription-cookies.json")
+	cookiesFile := browsercookies.Path(root)
 
 	if cookiesFile != expected {
 		t.Errorf("Expected cookies file path %s, got %s", expected, cookiesFile)

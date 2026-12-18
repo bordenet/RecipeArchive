@@ -134,6 +134,22 @@ class WebDeploymentTests(unittest.TestCase):
         self.assert_failed(self.invoke('--build', '--client-config', str(config), '--output', str(output)))
         self.assertFalse(output.exists())
 
+    def test_incompatible_flutter_sdk_fails_before_dependency_install(self):
+        config = self.public_config()
+        self.fake_build_tools()
+        marker = self.home / 'npm-ran'
+        npm = self.bin / 'npm'
+        npm.write_text('#!/usr/bin/env python3\nimport pathlib\n' +
+                       f'pathlib.Path({str(marker)!r}).touch()\n' + MOCK_BUILD)
+        flutter = self.bin / 'flutter'
+        flutter.write_text(flutter.read_text().replace('3.50.0', '3.35.2').replace('3.14.0', '3.9.2'))
+        output = self.home / 'artifact'
+        result = self.invoke('--build', '--client-config', str(config), '--output', str(output))
+        self.assert_failed(result)
+        self.assertIn('Flutter 3.50.0 / Dart 3.14.0', result.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse(output.exists())
+
     def test_changed_manifest_or_payload_fails_before_provider_mutation(self):
         candidate = self.candidate()
         (candidate[0] / 'web/flutter_bootstrap.js').write_text('modified')
@@ -284,6 +300,8 @@ if pathlib.Path(sys.argv[0]).name == 'npm':
     if sys.argv[1:] == ['run','build:extensions']:
         for platform in ['chrome','safari']:
             (cwd / 'extensions' / platform / 'manifest.json').write_text(json.dumps({'version':'0.7.0'}))
+elif sys.argv[1:] == ['--version', '--machine']:
+    print(json.dumps({'frameworkVersion': '3.50.0', 'dartSdkVersion': '3.14.0'}))
 elif sys.argv[1:3] == ['build','web']:
     base = sys.argv[sys.argv.index('--base-href')+1]
     target = cwd / 'build/web'
