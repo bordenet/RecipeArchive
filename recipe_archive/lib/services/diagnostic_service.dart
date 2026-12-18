@@ -177,12 +177,16 @@ class DiagnosticService {
     }
   }
 
-  Future<DiagnosticSummary?> getDiagnosticSummary() async {
+  Future<DiagnosticSummary?> getDiagnosticSummary({
+    required String authToken,
+  }) async {
+    if (authToken.trim().isEmpty) return null;
     try {
       final response = await http.get(
         Uri.parse('$_baseUrl/v1/diagnostic-summary'),
         headers: {
           'Content-Type': 'application/json',
+          'Authorization': 'Bearer $authToken',
         },
       );
 
