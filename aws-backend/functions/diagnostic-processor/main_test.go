@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -16,10 +17,18 @@ import (
 type fakeStore struct {
 	lists, reads int
 	fail         bool
+	listError    bool
+	objects      []types.Object
 }
 
 func (f *fakeStore) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
 	f.lists++
+	if f.listError {
+		return nil, errors.New("list failed")
+	}
+	if f.objects != nil {
+		return &s3.ListObjectsV2Output{Contents: f.objects}, nil
+	}
 	key := "failed-parsing/one.html"
 	if in.ContinuationToken != nil {
 		key = "failed-parsing/two.html"
@@ -90,5 +99,26 @@ func TestInvalidClaimsAndMissingConfiguration(t *testing.T) {
 	response, _ = handle(context.Background(), req, store, "bucket", "admin@example.org", now)
 	if response.StatusCode != 405 || store.lists != 0 {
 		t.Fatal(response, store)
+	}
+}
+
+func TestIncompleteListingAndBoundedSummary(t *testing.T) {
+	now := time.Unix(100, 0)
+	if _, err := analyze(context.Background(), &fakeStore{listError: true}, "bucket", now); err == nil {
+		t.Fatal("list failure hidden")
+	}
+	objects := []types.Object{{Key: aws.String("failed-parsing/not-html.json")}}
+	for i := 0; i < recentLimit+1; i++ {
+		objects = append(objects, types.Object{Key: aws.String(fmt.Sprintf("failed-parsing/%03d.html", i))})
+	}
+	result, err := analyze(context.Background(), &fakeStore{objects: objects}, "bucket", now)
+	if err != nil || result.TotalFailures != recentLimit+1 || len(result.RecentFailures) != recentLimit {
+		t.Fatal(result, err)
+	}
+	for i := recentLimit + 1; i <= maxObjects; i++ {
+		objects = append(objects, types.Object{Key: aws.String(fmt.Sprintf("failed-parsing/%03d.html", i))})
+	}
+	if _, err = analyze(context.Background(), &fakeStore{objects: objects}, "bucket", now); err == nil {
+		t.Fatal("partial summary reported as complete")
 	}
 }
