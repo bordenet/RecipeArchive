@@ -51,62 +51,27 @@ install_component() {
       print_info "Setting up AWS CDK infrastructure dependencies..."
       cd aws-backend/infrastructure
 
-      # Create CDK app entry point if missing
-      if [ ! -f "bin/recipe-archive.ts" ]; then
-        print_info "Creating missing CDK app entry point..."
-        mkdir -p bin
-        cat > bin/recipe-archive.ts <<'EOF'
-#!/usr/bin/env node
-import "source-map-support/register";
-import * as cdk from "aws-cdk-lib";
-import { RecipeArchiveStack } from "../lib/recipe-archive-stack";
-import * as dotenv from "dotenv";
-
-// Load environment variables from .env file if it exists
-dotenv.config({ path: "../../.env" });
-
-const app = new cdk.App();
-
-// Get admin email from environment variable or use default
-const adminEmail = process.env.ADMIN_EMAIL || "admin@example.com";
-
-// Create the main stack
-new RecipeArchiveStack(app, "RecipeArchiveStack", {
-  environment: "production",
-  adminEmail: adminEmail,
-  env: {
-    account: process.env.CDK_DEFAULT_ACCOUNT,
-    region: process.env.CDK_DEFAULT_REGION || "us-west-2",
-  },
-  description: "RecipeArchive production infrastructure stack",
-});
-
-app.synth();
-EOF
-        print_success "Created bin/recipe-archive.ts"
+      # The CDK entry point is tracked source. Dependency preparation is separate
+      # from deployment and cannot inherit operator AWS credentials.
+      if [ ! -f "app.ts" ]; then
+        print_error "Required tracked CDK entry point app.ts is missing"
+        return 1
       fi
-
-      if [ -f "package.json" ]; then
-        timeout 180 npm install > /dev/null 2>&1
-        print_success "AWS CDK dependencies installed"
-
-        # Check if Lambda functions are built
-        if [ ! -d "../functions/dist" ] || [ -z "$(ls -A ../functions/dist 2>/dev/null)" ]; then
-          print_info "Lambda functions will be built during CDK deployment"
-        else
-          print_success "Lambda function packages already built"
-        fi
-
-        # Only verify CDK setup if Lambda functions are built
-        if [ -d "../functions/dist" ] && [ -n "$(ls -A ../functions/dist 2>/dev/null)" ]; then
-          if timed_confirm "Verify AWS CDK setup by synthesizing CloudFormation templates?" 10 "N"; then
-            print_info "Synthesizing CDK templates..."
-            npm run synth > /dev/null 2>&1 || print_warning "CDK synthesis failed - check AWS credentials and configuration"
-          fi
-        else
-          print_info "CDK synthesis will be performed during deployment"
-        fi
+      local setup_home
+      setup_home=$(mktemp -d)
+      if ! env -i HOME="$setup_home" PATH="$PATH" timeout 180 npm ci --ignore-scripts --no-audit --no-fund; then
+        rm -rf "$setup_home"
+        print_error "CDK locked dependency installation failed"
+        return 1
       fi
+      if ! env -i HOME="$setup_home" PATH="$PATH" timeout 180 npm run build; then
+        rm -rf "$setup_home"
+        print_error "CDK build failed"
+        return 1
+      fi
+      rm -rf "$setup_home"
+      print_success "Pinned CDK dependencies and application built"
+      print_info "Use scripts/aws/deploy-infrastructure.sh --prepare after building reviewed Lambda packages"
 
       # Return to repository root explicitly
       cd "$REPO_ROOT"

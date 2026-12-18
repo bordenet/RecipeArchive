@@ -11,6 +11,8 @@ require (
 	golang.org/x/net v0.55.0
 )
 
+require github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.40.0 // indirect
+
 require (
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.8 // indirect
 	github.com/aws/aws-sdk-go-v2/credentials v1.17.27 // indirect
@@ -27,4 +29,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.26.4 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sts v1.30.3 // indirect
 	github.com/aws/smithy-go v1.24.2 // indirect
+	recipe-archive/normalizersecrets v0.0.0
 )
+
+replace recipe-archive/normalizersecrets => ../normalizersecrets

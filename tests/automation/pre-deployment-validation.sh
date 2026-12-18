@@ -104,6 +104,14 @@ else
     FAILED_TESTS=$((FAILED_TESTS + 1))
 fi
 
+# Test 4: Credentialless deployment regressions
+TOTAL_TESTS=$((TOTAL_TESTS + 1))
+if run_test "Deployment Regression Tests" "bash tools/test-deployment-scripts.sh"; then
+    PASSED_TESTS=$((PASSED_TESTS + 1))
+else
+    FAILED_TESTS=$((FAILED_TESTS + 1))
+fi
+
 # Generate Summary
 echo ""
 echo "==================================================================="
@@ -115,6 +123,7 @@ if [ $FAILED_TESTS -eq 0 ]; then
     echo -e "${GREEN}🚀 DEPLOYMENT APPROVED - No human intervention required${NC}"
     echo ""
     echo -e "${BLUE}Automated validations completed:${NC}"
+    echo "  • Deployment regressions ✓"
     echo "  • Extension regression testing ✓"
     echo "  • Build validation pipeline ✓" 
     echo "  • Critical component validation ✓"

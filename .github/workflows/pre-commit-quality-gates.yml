@@ -33,6 +33,15 @@ jobs:
           cd aws-backend/functions && find . -name go.mod -execdir go mod download \;
           npm install
 
+      - name: Deployment regression tests (credentialless)
+        run: |
+          bash tools/test-deployment-scripts.sh
+          npm --prefix aws-backend/infrastructure ci --ignore-scripts --no-audit --no-fund
+          npm --prefix aws-backend/infrastructure run build
+          npm --prefix aws-backend/infrastructure test
+          (cd tools/monorepo-validator-go && go test -run '^TestDeploymentInfrastructureRequiresEveryReadback$')
+          (cd tools && go test cmd/recipe-cli/deployment.go cmd/recipe-cli/deployment_test.go)
+
       - name: CRITICAL - Test All Go Modules Build
         run: |
           echo "🏗️ Testing all Go modules compile..."

@@ -33,9 +33,10 @@ aws cloudfront get-distribution --id YOUR_DIST_ID | jq '.Distribution.Status'
 # Check S3 bucket
 aws s3 ls s3://recipe-web-XXXXX/
 
-# Rollback: Redeploy last known good version
-git checkout <previous-commit>
-./scripts/web/deploy.sh
+# Inspect and roll back to the retained last known good artifact
+./scripts/web/deploy.sh --inspect
+# Use --rollback with the retained directory, reviewed digest and current pointer ETags.
+./scripts/web/deploy.sh --help
 ```
 
 ### Lambda Errors
@@ -72,7 +73,7 @@ aws s3api get-bucket-cors --bucket recipe-storage-XXXXX
 
 # Fix: Reapply bucket policy
 cd aws-backend/infrastructure
-npx cdk deploy --exclusively RecipeArchive-Backend
+../../scripts/aws/deploy-infrastructure.sh --help
 ```
 
 ### Cognito Auth Failures

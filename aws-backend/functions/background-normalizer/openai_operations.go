@@ -6,16 +6,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"time"
+
+	"recipe-archive/normalizersecrets"
 )
 
 // normalizeRecipeWithOpenAI normalizes recipe using OpenAI API
 func normalizeRecipeWithOpenAI(ctx context.Context, recipe *Recipe) (*Recipe, error) {
-	openaiApiKey := os.Getenv("OPENAI_API_KEY")
-	if openaiApiKey == "" {
-		return nil, fmt.Errorf("OPENAI_API_KEY environment variable not set")
+	openaiApiKey, err := normalizersecrets.OpenAIKey(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	// VALIDATION: Detect broken recipes with no content
