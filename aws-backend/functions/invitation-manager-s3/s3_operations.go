@@ -104,12 +104,38 @@ func getInvitationByToken(ctx context.Context, token string) (*InvitationToken, 
 	return nil, fmt.Errorf("invitation not found")
 }
 
+// Compare the current canonical record before deletion. Registration claims it
+// using a conditional write, so an invitation cannot be revoked or expired
+// between the claim and account creation by the reconstructed registration handler.
+type invitationRecordStore interface {
+	GetObject(context.Context, *s3.GetObjectInput, ...func(*s3.Options)) (*s3.GetObjectOutput, error)
+	DeleteObject(context.Context, *s3.DeleteObjectInput, ...func(*s3.Options)) (*s3.DeleteObjectOutput, error)
+}
+
+func deleteInvitationRecord(ctx context.Context, store invitationRecordStore, bucket *string, expected *InvitationToken) error {
+	key := fmt.Sprintf("invitations/tokens/%s.json", expected.ID)
+	result, err := store.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: aws.String(key)})
+	if err != nil {
+		return err
+	}
+	defer result.Body.Close()
+	var current InvitationToken
+	if err := json.NewDecoder(result.Body).Decode(&current); err != nil {
+		return err
+	}
+	if current.ID != expected.ID || current.Token != expected.Token || current.Status != expected.Status || current.Status == "registering" || aws.ToString(result.ETag) == "" {
+		return fmt.Errorf("invitation changed or registration is in progress")
+	}
+	_, err = store.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: bucket, Key: aws.String(key), IfMatch: result.ETag})
+	return err
+}
+
 // deleteExpiredInvitation removes an expired invitation from S3 and all indexes
 func deleteExpiredInvitation(ctx context.Context, invitation *InvitationToken) error {
 	logger.Info("deleting expired invitation", "invitationID", invitation.ID, "email", invitation.Email, "adminID", invitation.InvitedBy)
 
 	// 1. Delete main invitation record from S3
-	if err := deleteFromS3(ctx, fmt.Sprintf("invitations/tokens/%s.json", invitation.ID)); err != nil {
+	if err := deleteInvitationRecord(ctx, s3Client, aws.String(utils.GetS3BucketName()), invitation); err != nil {
 		return fmt.Errorf("failed to delete invitation from S3: %w", err)
 	}
 

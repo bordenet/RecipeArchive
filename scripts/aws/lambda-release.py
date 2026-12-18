@@ -23,16 +23,19 @@ FUNCTIONS = ROOT / "aws-backend/functions"
 DIST = FUNCTIONS / "dist"
 COMPONENTS = (
     "analytics-aggregator", "background-normalizer", "backup", "content-normalizer",
-    "diagnostics-mobile-share", "diagnostics", "health", "image-upload",
-    "invitation-manager-s3", "recipes",
+    "diagnostic-processor", "diagnostics-mobile-share", "diagnostics", "flutter-console-diagnostics",
+    "health", "image-upload", "invitation-manager-s3", "recipes", "registration-handler",
 )
-# The existing CDK stack still references these legacy functions. Verification can
-# accept individually reviewed packages, but the missing source cannot be built.
-LEGACY_COMPONENTS = ("diagnostic-processor", "flutter-console-diagnostics", "registration-handler")
 MAX_ZIP_SIZE = 50 * 1024 * 1024
 MAX_UNCOMPRESSED = 250 * 1024 * 1024
 ARCHITECTURE = "x86_64"
 NORMALIZERS = ("content-normalizer", "background-normalizer")
+REQUIRED_RUNTIME_FIELDS = {
+    "diagnostic-processor": ("ADMIN_EMAIL", "S3_FAILED_PARSING_BUCKET"),
+    "flutter-console-diagnostics": ("S3_STORAGE_BUCKET",),
+    "invitation-manager-s3": ("S3_RECIPE_STORAGE_BUCKET", "COGNITO_USER_POOL_ID"),
+    "registration-handler": ("S3_RECIPE_STORAGE_BUCKET", "COGNITO_USER_POOL_ID"),
+}
 
 
 class ReleaseError(Exception):
@@ -139,7 +142,7 @@ def artifact_bytes(path, digest):
 
 
 def verified_build(component):
-    require(component in COMPONENTS + LEGACY_COMPONENTS, "Unknown Lambda component: " + component)
+    require(component in COMPONENTS, "Unknown Lambda component: " + component)
     manifest = read_json(package_manifest(component))
     require(manifest.get("schema") == 1 and manifest.get("component") == component,
             "Invalid build manifest for " + component)
@@ -233,7 +236,7 @@ def build_cli(args):
             package_manifest(component).unlink(missing_ok=True)
         return
     if len(args) == 2 and args[0] == "--verify":
-        for component in selected_components(args[1], COMPONENTS + LEGACY_COMPONENTS):
+        for component in selected_components(args[1], COMPONENTS):
             manifest, _ = verified_build(component)
             print(f"Verified {component}: {manifest['sha256']}")
         return
@@ -305,6 +308,13 @@ def function_config(arn, qualifier=None, *, component=None, target=None):
         # Bind the release review to the secret reference without emitting it or
         # any runtime environment values in the release manifest or receipt.
         record["openai_secret_arn_sha256"] = sha256(secret_arn.encode())
+    if component in REQUIRED_RUNTIME_FIELDS:
+        variables = config.get("Environment", {}).get("Variables", {})
+        fields = REQUIRED_RUNTIME_FIELDS[component]
+        require(all(isinstance(variables.get(key), str) and variables[key].strip() for key in fields),
+                "Required Lambda runtime configuration is missing; migrate with reviewed CDK first: " + component)
+        configuration = {key: variables[key] for key in fields}
+        record["runtime_configuration_sha256"] = sha256(json.dumps(configuration, sort_keys=True).encode())
     return record
 
 
@@ -373,7 +383,7 @@ def capture_previous(component, target):
 def plan_release(components, target):
     mapping = reviewed_targets(target)
     if set(components) == set(COMPONENTS):
-        require(set(mapping) == set(COMPONENTS), "--all requires exactly the supported Lambda component targets; handle legacy assets through reviewed CDK")
+        require(set(mapping) == set(COMPONENTS), "--all requires exactly the supported Lambda component targets")
     plan = {"schema": 1, "target": target, "releases": {}}
     seen = set()
     for component in components:
@@ -397,6 +407,8 @@ def plan_release(components, target):
             alias["code_sha256"] = previous_version["code_sha256"]
             if component in NORMALIZERS:
                 alias["openai_secret_arn_sha256"] = previous_version["openai_secret_arn_sha256"]
+            if component in REQUIRED_RUNTIME_FIELDS:
+                alias["runtime_configuration_sha256"] = previous_version["runtime_configuration_sha256"]
             record["alias"] = alias
         if "alias" not in record and previous["code_sha256"] != manifest["code_sha256"]:
             # Existing direct-$LATEST integrations have no atomic alias switch.
@@ -443,6 +455,9 @@ def verify_previous_alias(arn, alias, component, target):
     if component in NORMALIZERS:
         require(previous_version["openai_secret_arn_sha256"] == alias.get("openai_secret_arn_sha256"),
                 "Previous alias version secret reference differs from reviewed rollback")
+    if component in REQUIRED_RUNTIME_FIELDS:
+        require(previous_version["runtime_configuration_sha256"] == alias.get("runtime_configuration_sha256"),
+                "Previous alias runtime configuration differs from reviewed rollback")
 
 
 def preflight_release(component, record, target):
@@ -457,7 +472,7 @@ def preflight_release(component, record, target):
             "Reviewed artifact metadata mismatch")
     previous = record["previous"]
     require(function_config(arn, component=component, target=target) == previous,
-            "Lambda revision or digest changed after release review (including normalizer secret reference)")
+            "Lambda revision, digest or runtime configuration changed after release review (including normalizer secret reference)")
     if "alias" in record:
         alias = record["alias"]
         expected = {key: alias[key] for key in ("name", "revision", "version")}

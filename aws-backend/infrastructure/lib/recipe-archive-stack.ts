@@ -41,6 +41,7 @@ export class RecipeArchiveStack extends cdk.Stack {
   private readonly artifactDirectory: string;
   private readonly recipeNormalizationQueue: sqs.Queue;
   private readonly stackEnvironment: string;
+  private readonly adminEmail: string;
 
   // Singleton Lambda function instances
   private _healthFunction: lambda.Function | undefined;
@@ -73,6 +74,7 @@ export class RecipeArchiveStack extends cdk.Stack {
 
     // Store environment for singleton methods
     this.stackEnvironment = props.environment;
+    this.adminEmail = props.adminEmail;
 
     // Cognito User Pool for Authentication
     this.userPool = new cognito.UserPool(this, "RecipeArchiveUserPool", {
@@ -1165,6 +1167,7 @@ export class RecipeArchiveStack extends cdk.Stack {
             ENVIRONMENT: this.stackEnvironment,
             REGION: this.region,
             S3_FAILED_PARSING_BUCKET: this.failedParsingBucket.bucketName,
+            ADMIN_EMAIL: this.adminEmail,
             COGNITO_USER_POOL_ID: this.userPool.userPoolId,
           },
           role: this.lambdaRole,
@@ -1196,6 +1199,7 @@ export class RecipeArchiveStack extends cdk.Stack {
             ENVIRONMENT: this.stackEnvironment,
             REGION: this.region,
             COGNITO_USER_POOL_ID: this.userPool.userPoolId,
+            S3_RECIPE_STORAGE_BUCKET: this.storageBucket.bucketName,
             FRONTEND_BASE_URL: "https://recipearchive.com",
           },
           role: this.lambdaRole,
@@ -1227,6 +1231,7 @@ export class RecipeArchiveStack extends cdk.Stack {
             ENVIRONMENT: this.stackEnvironment,
             REGION: this.region,
             COGNITO_USER_POOL_ID: this.userPool.userPoolId,
+            S3_RECIPE_STORAGE_BUCKET: this.storageBucket.bucketName,
             COGNITO_CLIENT_ID: this.userPoolClient.userPoolClientId,
           },
           role: this.lambdaRole,

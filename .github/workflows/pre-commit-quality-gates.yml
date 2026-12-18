@@ -72,7 +72,7 @@ jobs:
             if [ -f "$lambda_dir/main.go" ]; then
               echo "Testing Lambda: $lambda_dir"
               cd "$lambda_dir"
-              if ! GOOS=linux GOARCH=amd64 go build -o bootstrap *.go; then
+              if ! GOOS=linux GOARCH=amd64 go build -o bootstrap .; then
                 failed_lambdas+=("$lambda_dir")
               fi
               rm -f bootstrap  # cleanup

@@ -327,9 +327,29 @@ class LambdaReleaseTests(unittest.TestCase):
             self.assertEqual([action for action, _ in self.provider.writes],
                              ["update-function-code", "publish-version", "update-alias"])
 
-    def test_all_selection_requires_supported_exact_targets_and_excludes_legacy_assets(self):
-        self.assertEqual(len(release.selected_components("--all")), 10)
-        self.assertTrue(set(release.LEGACY_COMPONENTS).isdisjoint(release.selected_components("--all")))
+    def test_restored_lambdas_require_reviewed_cdk_configuration_before_code_change(self):
+        for component, fields in release.REQUIRED_RUNTIME_FIELDS.items():
+            with self.subTest(component=component):
+                self.provider.environment_variables = {}
+                with self.assertRaisesRegex(release.ReleaseError, "migrate with reviewed CDK first"):
+                    self.normalizer_plan(component)
+                self.provider.environment_variables = {field: "approved-" + field for field in fields}
+                plan, output = self.normalizer_plan(component)
+                self.assertIn("runtime_configuration_sha256", plan["releases"][component]["previous"])
+                self.assertNotIn("approved-", output)
+                self.provider.environment_variables[fields[0]] = "changed"
+                with self.assertRaisesRegex(release.ReleaseError, "changed after release review"):
+                    release.release_components([component], TARGET)
+        self.assertEqual(self.provider.writes, [])
+
+    def test_all_selection_requires_all_thirteen_source_backed_targets(self):
+        self.assertEqual(len(release.selected_components("--all")), 13)
+        for component in ("diagnostic-processor", "flutter-console-diagnostics", "registration-handler"):
+            self.assertIn(component, release.selected_components("--all"))
+            self.assertTrue((ROOT / "aws-backend/functions" / component / "main.go").is_file())
+            self.assertTrue((ROOT / "aws-backend/functions" / component / "go.mod").is_file())
+            ignored = subprocess.run(["git", "check-ignore", "--no-index", str(ROOT / "aws-backend/functions" / component / "main.go")], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(ignored.returncode, 1, ignored.stdout + ignored.stderr)
         self.assertIn("backup", release.selected_components("--all"))
         release.write_json(Path(os.environ["LAMBDA_TARGETS_FILE"]), self.mapping)
         with self.assertRaisesRegex(release.ReleaseError, "exactly the supported Lambda component targets"):
@@ -521,7 +541,7 @@ class LambdaReleaseTests(unittest.TestCase):
         result = subprocess.run([str(ROOT / "scripts/aws/multi-tenant.sh"), "dev"],
                                 env={"PATH": os.environ["PATH"]}, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("registration-handler source is missing", result.stderr)
+        self.assertIn("Select reviewed Lambda artifacts individually", result.stderr)
 
 
 if __name__ == "__main__":
