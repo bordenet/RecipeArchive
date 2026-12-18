@@ -64,14 +64,12 @@ test_script() {
 
     # Test AWS deployment scripts with syntax check only (no credentials needed)
     if [[ "$script_name" == *"deploy"* || "$script_name" == "manage-api-routes.sh" || "$script_dir" == *"/aws" ]]; then
-        # For deployment scripts, just verify syntax and that common.sh sources correctly
-        if bash -n "$script_path" 2>/dev/null && \
-           timeout 2 bash -c "source '$script_path' 2>&1 | grep -q 'source.*common.sh'" 2>/dev/null || \
-           bash -n "$script_path" 2>/dev/null; then
-            echo -e "${GREEN}✓  PASS${NC} $script_name (syntax + sourcing check)"
+        # Never source an executable deployment script, which can perform provider writes.
+        if bash -n "$script_path" 2>/dev/null; then
+            echo -e "${GREEN}✓  PASS${NC} $script_name (syntax check)"
             PASSED_SCRIPTS=$((PASSED_SCRIPTS + 1))
         else
-            echo -e "${RED}✗  FAIL${NC} $script_name (syntax or sourcing error)"
+            echo -e "${RED}✗  FAIL${NC} $script_name (syntax error)"
             FAILED_SCRIPTS=$((FAILED_SCRIPTS + 1))
             FAILED_TESTS+=("$script_name")
         fi

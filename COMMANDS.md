@@ -8,10 +8,10 @@
 | Validate Quick | `./validate-monorepo.sh --p1` |
 | Validate Medium | `./validate-monorepo.sh --med` |
 | Validate Mobile | `./validate-monorepo.sh --mobile` |
-| Deploy Infrastructure (CDK) | `./scripts/aws/deploy-infrastructure.sh` |
-| Deploy All (AWS + Web) | `./scripts/aws/all.sh` |
+| Prepare Infrastructure (CDK) | `./scripts/aws/deploy-infrastructure.sh --prepare` |
+| Deploy Reviewed AWS + Web Components | `./scripts/aws/all.sh --help` |
 | Deploy Lambda Functions | `./scripts/aws/lambda.sh --all` |
-| Deploy Web App | `./scripts/web/deploy.sh` |
+| Build/Reconcile/Deploy Reviewed Web App | `./scripts/web/deploy.sh --help` |
 | Build Extensions | `npm run build:extensions` |
 | Package Extensions | `./scripts/extensions/package.sh` |
 | Security Scan | `npm run security:scan` |
@@ -60,36 +60,23 @@
 | Android Help | `./scripts/android/help.sh` |
 | Android Clean | `./scripts/android/clean.sh` |
 
-## AWS Infrastructure Deployment
+## AWS Infrastructure and Application Releases
+
+Follow the [AWS release workflow](docs/deployment/release-workflow.md) to configure exact targets and reviewed manifests.
 
 | Task | Command |
 | --- | --- |
-| Deploy Infrastructure Stack | `./scripts/aws/deploy-infrastructure.sh` |
-| Show Infrastructure Diff | `./scripts/aws/deploy-infrastructure.sh --diff` |
-| Dry Run (Preview) | `./scripts/aws/deploy-infrastructure.sh --dry-run` |
-| Bootstrap CDK (First Time) | `./scripts/aws/deploy-infrastructure.sh --bootstrap` |
-| Deploy Lambda Code Only | `./scripts/aws/lambda.sh --all` |
-| Deploy Single Lambda | `./scripts/aws/lambda.sh <function-name>` |
-| Full Deployment (Infra + Code + Web) | `./scripts/aws/all.sh` |
-
-**Infrastructure deployment includes:**
-- Cognito user pools and authentication
-- S3 buckets with lifecycle policies (Glacier archiving)
-- Lambda infrastructure (memory, concurrency, log retention)
-- API Gateway with rate limiting (200 req/s, 10k/month)
-- CloudWatch monitoring and billing alerts
-- SQS queues for background processing
-- **Cost optimizations: $45-85/month savings (35-40% reduction)**
-
-## API Gateway Management Commands
-
-| Command | Purpose |
-| --- | --- |
-| `./scripts/manage-api-routes.sh show` | Display all API Gateway routes |
-| `./scripts/manage-api-routes.sh validate` | Check all Lambda integrations |
-| `./scripts/manage-api-routes.sh fix` | Auto-repair broken integrations |
-| `./scripts/validate-api-gateway.sh` | Standalone validation script |
-| `./scripts/validate-api-gateway.sh --fix` | Validate and fix in one command |
+| Prepare CDK assembly without AWS credentials | `./scripts/aws/deploy-infrastructure.sh --prepare` |
+| Preview exact prepared assembly | `./scripts/aws/deploy-infrastructure.sh --diff` |
+| Prepare named change set | `./scripts/aws/deploy-infrastructure.sh --plan NAME` |
+| Apply reviewed change set | `./scripts/aws/deploy-infrastructure.sh --apply ARN` |
+| Verify installed infrastructure | `./scripts/aws/deploy-infrastructure.sh --verify` |
+| Build, plan and promote Lambda code | `./scripts/aws/build-packages.sh --help` and `./scripts/aws/lambda.sh --help` |
+| Build, check, deploy and roll back web | `./scripts/web/deploy.sh --help` |
+| Aggregate reviewed application releases | `./scripts/aws/all.sh --help` |
+| Local deployment regressions | `npm run test:deployment` |
+| Read deployed API route receipt | `./scripts/manage-api-routes.sh show` |
+| Verify the reviewed route receipt | `./scripts/manage-api-routes.sh validate` |
 
 ## Monitoring & CloudWatch
 

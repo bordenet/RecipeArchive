@@ -1,3 +1,4 @@
+import { canonicalEnvironment } from "./environment";
 import * as cdk from "aws-cdk-lib";
 import { Construct } from "constructs";
 import * as cognito from "aws-cdk-lib/aws-cognito";
@@ -34,6 +35,7 @@ export class RecipeArchiveSecureStack extends cdk.Stack {
     props: RecipeArchiveSecureStackProps
   ) {
     super(scope, id, props);
+    const production = canonicalEnvironment(props.environment) === "prod";
 
     // Generate secure random suffix for all resources
     const secureId = crypto.randomBytes(8).toString("hex");
@@ -118,14 +120,14 @@ export class RecipeArchiveSecureStack extends cdk.Stack {
       bucketName: `recipe-storage-${secureId}-${this.account}`,
       encryption: s3.BucketEncryption.S3_MANAGED,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
-      versioned: props.environment === "prod",
+      versioned: production,
       lifecycleRules: [
         {
           id: "delete-incomplete-uploads",
           abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
         },
         // Environment-specific retention policies (matching original)
-        ...(props.environment === "prod"
+        ...(production
           ? [
               {
                 id: "archive-old-files",
@@ -146,7 +148,7 @@ export class RecipeArchiveSecureStack extends cdk.Stack {
             ]),
       ],
       removalPolicy:
-        props.environment === "prod"
+        production
           ? cdk.RemovalPolicy.RETAIN
           : cdk.RemovalPolicy.DESTROY,
     });
@@ -160,7 +162,7 @@ export class RecipeArchiveSecureStack extends cdk.Stack {
       lifecycleRules: [
         {
           id: "delete-temp-files",
-          expiration: cdk.Duration.days(props.environment === "prod" ? 7 : 1),
+          expiration: cdk.Duration.days(production ? 7 : 1),
           abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
         },
       ],

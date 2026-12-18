@@ -1,457 +1,237 @@
 #!/usr/bin/env bash
-
-################################################################################
-# RecipeArchive Infrastructure Deployment
-################################################################################
-# PURPOSE: Deploy AWS infrastructure stack using CDK
-#   - Deploys Cognito user pools and authentication
-#   - Deploys S3 buckets (storage, temp, failed parsing)
-#   - Deploys Lambda function infrastructure (memory, concurrency, logs)
-#   - Deploys API Gateway with rate limiting and CORS
-#   - Deploys CloudWatch monitoring and billing alerts
-#   - Deploys SQS queues for background processing
-#
-# USAGE:
-#   ./scripts/aws/deploy-infrastructure.sh [options]
-#
-# EXAMPLES:
-#   ./scripts/aws/deploy-infrastructure.sh              # Deploy all stacks
-#   ./scripts/aws/deploy-infrastructure.sh --dry-run    # Show what would be deployed
-#   ./scripts/aws/deploy-infrastructure.sh --diff       # Show differences
-#
-# DEPENDENCIES:
-#   - AWS CLI
-#   - Node.js 18+
-#   - AWS CDK CLI (npm install -g aws-cdk)
-#   - jq (for JSON parsing)
-#
-# ENVIRONMENT VARIABLES:
-#   - AWS credentials
-#   - OPENAI_API_KEY (for Lambda runtime environment)
-#
-# NOTES:
-#   - Requires AWS credentials configured
-#   - First-time deployments require CDK bootstrap
-#   - Deploys infrastructure configuration, NOT Lambda function code
-#   - For Lambda code updates, use ./scripts/aws/lambda.sh
-################################################################################
-
-# Source common library
+# Prepare, review, apply and verify one exact RecipeArchive CloudFormation stack.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../lib/common.sh"
 init_script
+source "$SCRIPT_DIR/../lib/deployment.sh"
 
-# Script variables
-readonly REPO_ROOT="$(get_repo_root)"
-readonly INFRA_DIR="$REPO_ROOT/aws-backend/infrastructure"
+readonly INFRA_DIR="$SCRIPT_DIR/../../aws-backend/infrastructure"
+readonly ASSEMBLY="$INFRA_DIR/cdk.out"
+readonly STACK_ID="RecipeArchiveStack"
+readonly TEMPLATE="$ASSEMBLY/$STACK_ID.template.json"
+readonly CDK="$INFRA_DIR/node_modules/.bin/cdk"
+readonly ASSET_COMPONENTS=(analytics-aggregator background-normalizer backup content-normalizer diagnostics-mobile-share diagnostics health image-upload invitation-manager-s3 recipes flutter-console-diagnostics diagnostic-processor registration-handler)
 
 print_usage() {
-    echo "🏗️  RecipeArchive Infrastructure Deployment Tool"
-    echo ""
-    echo "Usage:"
-    echo "  ./scripts/aws/deploy-infrastructure.sh              # Deploy all stacks"
-    echo "  ./scripts/aws/deploy-infrastructure.sh --diff       # Show infrastructure differences"
-    echo "  ./scripts/aws/deploy-infrastructure.sh --dry-run    # Show what would be deployed"
-    echo "  ./scripts/aws/deploy-infrastructure.sh --bootstrap  # Bootstrap CDK (first-time only)"
-    echo "  ./scripts/aws/deploy-infrastructure.sh --help       # Show this help"
-    echo ""
-    echo "What this deploys:"
-    echo "  ✅ Cognito user pools and authentication"
-    echo "  ✅ S3 buckets with lifecycle policies (Glacier archiving)"
-    echo "  ✅ Lambda infrastructure (memory, concurrency, log retention)"
-    echo "  ✅ API Gateway with rate limiting and throttling"
-    echo "  ✅ CloudWatch monitoring and billing alerts"
-    echo "  ✅ SQS queues for background processing"
-    echo ""
-    echo "Cost optimization features:"
-    echo "  💰 Lambda memory optimization (9 functions → 128MB)"
-    echo "  💰 Lambda reserved concurrency (11 functions capped)"
-    echo "  💰 CloudWatch log retention (7-30 days, not indefinite)"
-    echo "  💰 API Gateway rate limiting (200 req/s, 10k/month)"
-    echo "  💰 S3 Glacier lifecycle (90 days) and Deep Archive (365 days)"
-    echo ""
-    echo "Expected savings: \$45-85/month (35-40% cost reduction)"
+    cat <<'USAGE'
+Usage: deploy-infrastructure.sh [--prepare | --diff | --dry-run | --plan NAME | --apply ARN | --verify | --bootstrap]
+  --prepare      Build pinned CDK application and synthesize verified Lambda ZIPs offline.
+  --diff         Preview prepared assembly against the selected stack (default).
+  --dry-run      Alias for --diff; no cloud writes.
+  --plan NAME    Prepare a CloudFormation change set without executing it.
+  --apply ARN    Apply the exact reviewed change-set ARN and verify the installed stack.
+  --verify       Read back and verify the prepared assembly against the installed stack.
+  --bootstrap    Bootstrap only the configured AWS account and Region.
+Requires AWS_ACCOUNT_ID, AWS_REGION, DEPLOY_ROLE_ARN, DEPLOY_ENVIRONMENT, DEPLOY_STACK_NAME,
+OPENAI_SECRET_ARN and ADMIN_EMAIL. Use DEPLOY_RESOURCE_ENVIRONMENT for a different
+historical physical resource label. After --prepare set DEPLOY_ASSEMBLY_SHA256 to
+its printed digest before diff, plan, apply or verification. Review live bucket
+configuration and backups before applying a change to existing data resources.
+USAGE
 }
 
-check_prerequisites() {
-    log_header "Checking Prerequisites"
+mode="${1:---diff}"
+case "$mode" in
+    --help|-h) print_usage; exit 0 ;;
+    --plan|--apply) [[ "$#" == 2 ]] || die "$mode requires one argument" ;;
+    --prepare|--diff|--dry-run|--verify|--bootstrap) [[ "$#" -le 1 ]] || die "Unexpected arguments" ;;
+    *) print_usage; die "Unknown option: $mode" ;;
+esac
 
-    # Check AWS CLI
-    if ! command -v aws > /dev/null 2>&1; then
-        log_error "AWS CLI not found"
-        log_error "Install with: brew install awscli"
-        return 1
-    fi
-    log_success "AWS CLI found"
+deploy_load_config
+deploy_require_target
+: "${DEPLOY_STACK_NAME:?Set the exact CloudFormation stack name}"
+: "${OPENAI_SECRET_ARN:?Set the complete OpenAI provider secret ARN}"
+: "${ADMIN_EMAIL:?Set the actual administrator email}"
+[[ "$DEPLOY_STACK_NAME" =~ ^[A-Za-z][A-Za-z0-9-]{0,127}$ ]] || die "Invalid stack name"
+[[ "$OPENAI_SECRET_ARN" == "arn:aws:secretsmanager:${AWS_REGION}:${AWS_ACCOUNT_ID}:secret:"* && "$OPENAI_SECRET_ARN" =~ -[A-Za-z0-9]{6}$ && "$OPENAI_SECRET_ARN" != *\** ]] || die "Secret reference does not match configured account and Region"
+case "$DEPLOY_ENVIRONMENT:${DEPLOY_RESOURCE_ENVIRONMENT:-}" in
+    prod:|prod:production|prod:prod|dev:|dev:dev|dev:development) ;;
+    *) die "Physical resource label conflicts with the deployment environment" ;;
+esac
+export DEPLOY_STACK_NAME DEPLOY_RESOURCE_ENVIRONMENT OPENAI_SECRET_ARN ADMIN_EMAIL
 
-    # Check AWS credentials
-    if ! aws sts get-caller-identity > /tmp/deploy-infrastructure.log 2>&1; then
-        log_error "AWS credentials not configured"
-        log_error "Run: aws configure"
-        return 1
-    fi
-
-    local aws_account=$(aws sts get-caller-identity --query Account --output text)
-    local aws_user=$(aws sts get-caller-identity --query Arn --output text | cut -d'/' -f2)
-    log_success "AWS credentials configured (Account: $aws_account, User: $aws_user)"
-
-    # Check Node.js
-    if ! command -v node > /dev/null 2>&1; then
-        log_error "Node.js not found"
-        log_error "Install with: brew install node"
-        return 1
-    fi
-
-    local node_version=$(node --version)
-    log_success "Node.js found ($node_version)"
-
-    # Check CDK CLI
-    if ! command -v cdk > /dev/null 2>&1; then
-        log_error "AWS CDK CLI not found"
-        log_error "Install with: npm install -g aws-cdk"
-        return 1
-    fi
-
-    local cdk_version=$(cdk --version 2>&1 | head -1)
-    log_success "AWS CDK found ($cdk_version)"
-
-    # Check jq
-    if ! command -v jq > /dev/null 2>&1; then
-        log_warning "jq not found - output formatting will be limited"
-        log_warning "Install with: brew install jq"
-    else
-        log_success "jq found"
-    fi
-
-    # Check infrastructure directory
-    if [ ! -d "$INFRA_DIR" ]; then
-        log_error "Infrastructure directory not found: $INFRA_DIR"
-        return 1
-    fi
-    log_success "Infrastructure directory found"
-
-    # Check package.json
-    if [ ! -f "$INFRA_DIR/package.json" ]; then
-        log_error "package.json not found in $INFRA_DIR"
-        return 1
-    fi
-    log_success "CDK package.json found"
-
-    echo ""
-    return 0
+assembly_digest() {
+    python3 - "$ASSEMBLY" <<'PY'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+if not root.is_dir():
+    raise SystemExit("Prepared CDK assembly not found")
+digest = hashlib.sha256()
+for file in sorted(root.rglob('*')):
+    if file.is_symlink():
+        raise SystemExit(f"Unexpected symlink in prepared assembly: {file}")
+    if file.is_file():
+        digest.update(file.relative_to(root).as_posix().encode())
+        digest.update(b'\0')
+        digest.update(hashlib.sha256(file.read_bytes()).digest())
+print(digest.hexdigest())
+PY
 }
 
-install_dependencies() {
-    log_header "Installing CDK Dependencies"
+prepare_assembly() (
+    # This mode intentionally performs no AWS identity calls. Build processes cannot
+    # inherit operator tokens, profiles, npm settings or the operator's HOME.
+    local component build_home digest
+    build_home=$(mktemp -d)
+    trap 'rm -rf "$build_home"' EXIT
+    for component in "${ASSET_COMPONENTS[@]}"; do
+        env -i PATH="$PATH" HOME="$build_home" AWS_EC2_METADATA_DISABLED=true \
+            "$SCRIPT_DIR/build-packages.sh" --verify "$component" || die "Missing or invalid reviewed artifact: $component"
+    done
+    (
+        cd "$INFRA_DIR"
+        env -i PATH="$PATH" HOME="$build_home" timeout 600 npm ci --ignore-scripts --no-audit --no-fund
+        env -i PATH="$PATH" HOME="$build_home" timeout 600 npm run build
+        env -i PATH="$PATH" HOME="$build_home" AWS_EC2_METADATA_DISABLED=true \
+            AWS_ACCOUNT_ID="$AWS_ACCOUNT_ID" AWS_REGION="$AWS_REGION" DEPLOY_ENVIRONMENT="$DEPLOY_ENVIRONMENT" \
+            DEPLOY_RESOURCE_ENVIRONMENT="${DEPLOY_RESOURCE_ENVIRONMENT:-}" DEPLOY_STACK_NAME="$DEPLOY_STACK_NAME" \
+            OPENAI_SECRET_ARN="$OPENAI_SECRET_ARN" ADMIN_EMAIL="$ADMIN_EMAIL" \
+            timeout 600 "$CDK" synth "$STACK_ID" --no-lookups --output "$ASSEMBLY" --quiet
+    ) || die "Offline assembly preparation failed"
+    digest=$(assembly_digest) || die "Could not fingerprint prepared assembly"
+    printf 'DEPLOY_ASSEMBLY_SHA256=%s\n' "$digest"
+    log_success "Prepared the selected stack offline; review digest and assembly before planning"
+)
 
-    cd "$INFRA_DIR"
-
-    # Check if node_modules exists and is up to date
-    if [ -d "node_modules" ] && [ -f "package-lock.json" ]; then
-        log_info "node_modules exists, checking if update needed..."
-
-        # Compare package.json and package-lock.json timestamps
-        if [ "package.json" -nt "package-lock.json" ]; then
-            log_warning "package.json is newer than package-lock.json"
-            log_info "Running npm install to update dependencies..."
-            if ! npm install > /tmp/deploy-infrastructure.log 2>&1; then
-                log_error "npm install failed. See /tmp/deploy-infrastructure.log"
-                return 1
-            fi
-        else
-            log_success "Dependencies are up to date"
-        fi
-    else
-        log_info "Installing dependencies..."
-        if ! npm install > /tmp/deploy-infrastructure.log 2>&1; then
-            log_error "npm install failed. See /tmp/deploy-infrastructure.log"
-            return 1
-        fi
-        log_success "Dependencies installed"
-    fi
-
-    cd - > /dev/null
-    echo ""
-    return 0
-}
-
-bootstrap_cdk() {
-    log_header "Bootstrapping CDK"
-
-    log_info "This is required for first-time CDK deployments"
-    log_info "Creates S3 bucket and IAM roles for CDK deployments"
-
-    cd "$INFRA_DIR"
-
-    if ! cdk bootstrap > /tmp/deploy-infrastructure.log 2>&1; then
-        log_error "CDK bootstrap failed. See /tmp/deploy-infrastructure.log"
-        cd - > /dev/null
-        return 1
-    fi
-
-    log_success "CDK bootstrap completed"
-    cd - > /dev/null
-    echo ""
-    return 0
-}
-
-show_diff() {
-    log_header "Showing Infrastructure Differences"
-
-    cd "$INFRA_DIR"
-
-    log_info "Comparing deployed stack with current code..."
-    echo ""
-
-    if ! cdk diff 2>&1 | tee /tmp/deploy-infrastructure-diff.log; then
-        log_error "cdk diff failed. See /tmp/deploy-infrastructure-diff.log"
-        cd - > /dev/null
-        return 1
-    fi
-
-    cd - > /dev/null
-    echo ""
-    return 0
-}
-
-deploy_infrastructure() {
-    log_header "Deploying Infrastructure"
-
-    cd "$INFRA_DIR"
-
-    log_info "Deploying CDK stack..."
-    log_warning "This may take 5-10 minutes"
-    echo ""
-
-    # Export OPENAI_API_KEY for CDK deployment (Lambda environment variable)
-    export OPENAI_API_KEY="$OPENAI_API_KEY"
-
-    # Deploy with --all flag to deploy all stacks
-    # --require-approval never: auto-approve for scripted deployments
-    # --outputs-file: save outputs to JSON for later use
-    if ! cdk deploy --all \
-        --require-approval never \
-        --outputs-file outputs.json \
-        2>&1 | tee /tmp/deploy-infrastructure.log; then
-        log_error "CDK deployment failed. See /tmp/deploy-infrastructure.log"
-        cd - > /dev/null
-        return 1
-    fi
-
-    log_success "Infrastructure deployment completed"
-
-    # Display outputs if available
-    if [ -f "outputs.json" ] && command -v jq > /dev/null 2>&1; then
-        echo ""
-        log_header "Deployment Outputs"
-        jq -r 'to_entries[] | "\(.key):\n" + (.value | to_entries[] | "  \(.key): \(.value)")' outputs.json
-    fi
-
-    cd - > /dev/null
-    echo ""
-    return 0
+verify_assembly() {
+    [[ -f "$TEMPLATE" && -f "$ASSEMBLY/manifest.json" ]] || die "Run --prepare without cloud credentials first"
+    [[ "$(assembly_digest)" == "${DEPLOY_ASSEMBLY_SHA256:?Set the reviewed assembly digest}" ]] || die "Prepared assembly digest mismatch"
+    jq -e --arg id "$STACK_ID" --arg stack "$DEPLOY_STACK_NAME" --arg target "aws://${AWS_ACCOUNT_ID}/${AWS_REGION}" \
+        '(.artifacts[$id].properties.stackName // $id) == $stack and .artifacts[$id].environment == $target' "$ASSEMBLY/manifest.json" >/dev/null || die "Prepared assembly target mismatch"
 }
 
 verify_deployment() {
-    log_header "Verifying Deployment"
-
-    log_info "Checking Lambda function configurations..."
-
-    # Check a few key Lambda functions to verify cost optimizations
-    local test_functions=(
-        "RecipeArchive-dev-DiagnosticsFunction"
-        "RecipeArchive-dev-InvitationManagerFunction"
-        "RecipeArchive-dev-RegistrationHandlerFunction"
-    )
-
-    local verification_passed=true
-
-    for func_pattern in "${test_functions[@]}"; do
-        # Get actual function name (may have random suffix)
-        local func_name=$(aws lambda list-functions \
-            --query "Functions[?contains(FunctionName, \`$func_pattern\`)].FunctionName" \
-            --output text 2>/dev/null | head -1)
-
-        if [ -z "$func_name" ]; then
-            log_warning "Function not found: $func_pattern"
-            continue
+    local stack resources template expected row logical physical memory concurrency config live_concurrency asset_key code_digest retention live_logs secret_reference
+    stack=$(deploy_aws cloudformation describe-stacks --stack-name "$DEPLOY_STACK_NAME" --output json) || die "Cannot read deployed stack"
+    jq -e --arg name "$DEPLOY_STACK_NAME" --arg prefix "arn:aws:cloudformation:${AWS_REGION}:${AWS_ACCOUNT_ID}:stack/${DEPLOY_STACK_NAME}/" \
+        '.Stacks | length == 1 and .[0].StackName == $name and (.[0].StackId | startswith($prefix)) and (.[0].StackStatus | IN("CREATE_COMPLETE", "UPDATE_COMPLETE", "IMPORT_COMPLETE"))' <<<"$stack" >/dev/null || die "Stack outcome is unknown or unsuccessful"
+    template=$(deploy_aws cloudformation get-template --stack-name "$DEPLOY_STACK_NAME" --template-stage Original --output json) || die "Cannot read installed template"
+    expected=$(jq -cS . "$TEMPLATE")
+    [[ "$(jq -cS '.TemplateBody | if type == "string" then fromjson else . end' <<<"$template")" == "$expected" ]] || die "Installed stack template differs from reviewed template"
+    resources=$(deploy_aws cloudformation list-stack-resources --stack-name "$DEPLOY_STACK_NAME" --output json) || die "Cannot inspect stack resources"
+    jq -e --argjson expected "$expected" '
+        .StackResourceSummaries as $actual | all($expected.Resources | to_entries[];
+          . as $resource | [$actual[] | select(.LogicalResourceId == $resource.key and .ResourceType == $resource.value.Type and (.PhysicalResourceId | type == "string" and length > 0) and (.ResourceStatus | IN("CREATE_COMPLETE", "UPDATE_COMPLETE", "IMPORT_COMPLETE")))] | length == 1)
+    ' <<<"$resources" >/dev/null || die "Missing, ambiguous or unsuccessful stack resources"
+    while IFS= read -r row; do
+        logical=$(jq -r '.key' <<<"$row")
+        memory=$(jq -r '.value.Properties.MemorySize // 128' <<<"$row")
+        concurrency=$(jq -r '.value.Properties.ReservedConcurrentExecutions // empty' <<<"$row")
+        physical=$(jq -er --arg logical "$logical" '.StackResourceSummaries[] | select(.LogicalResourceId == $logical) | .PhysicalResourceId' <<<"$resources")
+        asset_key=$(jq -er '.value.Properties.Code.S3Key' <<<"$row") || die "Missing staged code reference for $logical"
+        [[ "$asset_key" =~ ^[a-f0-9]{64}\.zip$ && -f "$ASSEMBLY/asset.$asset_key" ]] || die "Missing staged code bytes for $logical"
+        code_digest=$(python3 - "$ASSEMBLY/asset.$asset_key" <<'PYCODE'
+import base64, hashlib, pathlib, sys
+print(base64.b64encode(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).digest()).decode())
+PYCODE
+        ) || die "Cannot hash staged code bytes for $logical"
+        config=$(deploy_aws lambda get-function-configuration --function-name "$physical" --output json) || die "Cannot verify Lambda $logical"
+        jq -e --argjson memory "$memory" --arg digest "$code_digest" --arg arn "arn:aws:lambda:${AWS_REGION}:${AWS_ACCOUNT_ID}:function:${physical}" \
+            '.FunctionArn == $arn and .MemorySize == $memory and .CodeSha256 == $digest and .Architectures == ["x86_64"] and .State == "Active" and .LastUpdateStatus == "Successful"' <<<"$config" >/dev/null || die "Lambda configuration mismatch: $logical"
+        secret_reference=$(jq -r '.value.Properties.Environment.Variables.OPENAI_SECRET_ARN // empty' <<<"$row")
+        if [[ -n "$secret_reference" ]]; then
+            jq -e --arg arn "$secret_reference" '.Environment.Variables | .OPENAI_SECRET_ARN == $arn and (has("OPENAI_API_KEY") | not)' <<<"$config" >/dev/null || die "Normalizer secret configuration mismatch: $logical"
         fi
-
-        # Get function configuration
-        local config=$(aws lambda get-function-configuration \
-            --function-name "$func_name" \
-            --output json 2>/dev/null)
-
-        if [ -z "$config" ]; then
-            log_warning "Could not get configuration for: $func_name"
-            continue
+        if [[ -n "$concurrency" ]]; then
+            live_concurrency=$(deploy_aws lambda get-function-concurrency --function-name "$physical" --output json) || die "Cannot verify reserved concurrency for $logical"
+            jq -e --argjson concurrency "$concurrency" '.ReservedConcurrentExecutions == $concurrency' <<<"$live_concurrency" >/dev/null || die "Lambda concurrency mismatch: $logical"
         fi
-
-        local memory=$(echo "$config" | jq -r '.MemorySize')
-        local concurrency=$(echo "$config" | jq -r '.ReservedConcurrentExecutions // "none"')
-
-        log_info "$func_name:"
-        log_info "  Memory: ${memory}MB"
-        log_info "  Reserved Concurrency: $concurrency"
-
-        # Verify expected memory size (should be 128MB for optimized functions)
-        if [ "$memory" != "128" ]; then
-            log_warning "  Expected 128MB, got ${memory}MB"
-            verification_passed=false
-        fi
-    done
-
-    echo ""
-
-    if [ "$verification_passed" = true ]; then
-        log_success "Deployment verification passed"
-    else
-        log_warning "Some verification checks failed - review configuration"
-    fi
-
-    echo ""
-    return 0
+    done < <(jq -c '.Resources | to_entries[] | select(.value.Type == "AWS::Lambda::Function")' "$TEMPLATE")
+    while IFS= read -r row; do
+        logical=$(jq -r '.key' <<<"$row")
+        retention=$(jq -er '.value.Properties.RetentionInDays' <<<"$row") || die "Missing log retention for $logical"
+        physical=$(jq -er --arg logical "$logical" '.StackResourceSummaries[] | select(.LogicalResourceId == $logical) | .PhysicalResourceId' <<<"$resources")
+        live_logs=$(deploy_aws logs describe-log-groups --log-group-name-prefix "$physical" --output json) || die "Cannot verify log retention for $logical"
+        jq -e --arg physical "$physical" --argjson retention "$retention" '[.logGroups[] | select(.logGroupName == $physical)] | length == 1 and .[0].retentionInDays == $retention' <<<"$live_logs" >/dev/null || die "Log retention mismatch: $logical"
+    done < <(jq -c '.Resources | to_entries[] | select(.value.Type == "AWS::Logs::LogGroup")' "$TEMPLATE")
+    verify_storage_policy
+    log_success "Deployment verification passed for all expected resources and mandatory configuration checks"
 }
 
-main() {
-    local start_time=$(date +%s)
-    local mode="deploy"
-
-    # Parse command line arguments (check help first, before loading .env)
-    case "${1:-}" in
-        --help|-h)
-            print_usage
-            exit 0
-            ;;
-        --dry-run)
-            mode="dry-run"
-            ;;
-        --diff)
-            mode="diff"
-            ;;
-        --bootstrap)
-            mode="bootstrap"
-            ;;
-        "")
-            mode="deploy"
-            ;;
-        *)
-            log_error "Unknown option: $1"
-            print_usage
-            die "Deployment failed"
-            ;;
-    esac
-
-    # Load environment variables (after help check)
-    if [ -f "$REPO_ROOT/.env" ]; then
-        log_info "Loading environment variables from .env"
-        source "$REPO_ROOT/scripts/load-env.sh"
-    else
-        log_error ".env file not found in repo root"
-        log_error "Please create .env from .env.example and populate AWS credentials"
-        die "Deployment failed"
-    fi
-
-    # Check if OPENAI_API_KEY is set (required for Lambda runtime)
-    if [ -z "$OPENAI_API_KEY" ]; then
-        log_warning "OPENAI_API_KEY not set in .env"
-        log_warning "Lambda functions will deploy but OpenAI features will not work"
-        log_warning "Set OPENAI_API_KEY in .env before deploying if you need recipe normalization"
-    fi
-
-    log_header "RecipeArchive Infrastructure Deployment"
-
-    # Check prerequisites for all modes
-    if ! check_prerequisites; then
-        die "Prerequisites check failed"
-    fi
-
-    # Install dependencies for all modes except dry-run
-    if [ "$mode" != "dry-run" ]; then
-        if ! install_dependencies; then
-            die "Dependency installation failed"
-        fi
-    fi
-
-    # Execute based on mode
-    case "$mode" in
-        dry-run)
-            log_header "Dry Run - What Would Be Deployed"
-            echo ""
-            log_info "CDK Infrastructure Stack:"
-            log_info "  Location: $INFRA_DIR"
-            log_info "  Region: ${AWS_REGION:-us-west-2}"
-            log_info "  Account: $(aws sts get-caller-identity --query Account --output text)"
-            echo ""
-            log_info "Resources that would be deployed/updated:"
-            log_info "  ✅ Cognito User Pool and Client"
-            log_info "  ✅ S3 Buckets (storage, temp, failed-parsing)"
-            log_info "  ✅ Lambda Functions (11 total)"
-            log_info "  ✅ API Gateway REST API"
-            log_info "  ✅ SQS Queue (recipe normalization)"
-            log_info "  ✅ CloudWatch Log Groups"
-            log_info "  ✅ IAM Roles and Policies"
-            log_info "  ✅ Budget Alerts and Monitoring"
-            echo ""
-            log_info "Cost optimizations included:"
-            log_info "  💰 Lambda memory: 9 functions → 128MB"
-            log_info "  💰 Lambda concurrency: 11 functions with limits"
-            log_info "  💰 CloudWatch logs: 7-30 day retention"
-            log_info "  💰 API Gateway: 200 req/s rate limiting"
-            log_info "  💰 S3 lifecycle: Glacier (90d) + Deep Archive (365d)"
-            echo ""
-            log_success "Dry run completed (no changes made)"
-            ;;
-
-        bootstrap)
-            if ! bootstrap_cdk; then
-                die "CDK bootstrap failed"
-            fi
-            ;;
-
-        diff)
-            if ! show_diff; then
-                die "CDK diff failed"
-            fi
-            ;;
-
-        deploy)
-            if ! deploy_infrastructure; then
-                die "Infrastructure deployment failed"
-            fi
-
-            if ! verify_deployment; then
-                log_warning "Verification had warnings but deployment succeeded"
-            fi
-
-            # Enforce log retention to prevent CloudWatch cost overruns
-            log_header "Enforcing CloudWatch Log Retention"
-            log_info "Setting retention policies to prevent unbounded log storage costs..."
-            if "$REPO_ROOT/scripts/aws/set-log-retention.sh" 7; then
-                log_success "Log retention policies enforced (7 days)"
-            else
-                log_warning "Log retention enforcement had issues (non-fatal)"
-            fi
-
-            local end_time=$(date +%s)
-            local duration=$((end_time - start_time))
-
-            log_header "Deployment Summary"
-            log_success "🎉 INFRASTRUCTURE DEPLOYMENT COMPLETED!"
-            echo ""
-            log_info "⏱️  Total deployment time: ${duration}s"
-            log_info "📋 Next steps:"
-            log_info "  1. Copy outputs from outputs.json to .env file"
-            log_info "  2. Deploy Lambda function code: ./scripts/aws/lambda.sh --all"
-            log_info "  3. Deploy web app: ./scripts/web/deploy.sh"
-            log_info "  4. Verify deployment: ./validate-monorepo.sh --all"
-            echo ""
-            log_info "💰 Cost optimizations deployed:"
-            log_success "  ✅ Expected savings: \$45-85/month (35-40% reduction)"
-            log_success "  ✅ CloudWatch log retention: 7 days (prevents unbounded storage)"
-            echo ""
-            ;;
-    esac
+storage_bucket_name() {
+    jq -er '.Resources | [.[] | select(.Type == "AWS::S3::Bucket" and (.Properties.BucketName|startswith("recipearchive-storage-"))) | .Properties.BucketName] | if length == 1 then .[0] else error("Expected exactly one storage bucket") end' "$TEMPLATE"
 }
 
-main "$@"
+read_storage_policy() {
+    local bucket="$1"
+    versioning=$(deploy_aws s3api get-bucket-versioning --bucket "$bucket" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json) || die "Storage versioning read failed"
+    lifecycle=$(deploy_aws s3api get-bucket-lifecycle-configuration --bucket "$bucket" --expected-bucket-owner "$AWS_ACCOUNT_ID" --output json) || die "Storage lifecycle read failed"
+    jq -e 'type == "object"' <<<"$versioning" >/dev/null || die "Storage versioning readback was invalid"
+    jq -e '.Rules | type == "array"' <<<"$lifecycle" >/dev/null || die "Storage lifecycle readback was invalid"
+}
+
+verify_storage_policy() {
+    local bucket versioning lifecycle rule_keys
+    bucket=$(storage_bucket_name) || die "Missing exact storage bucket in template"
+    read_storage_policy "$bucket"
+    rule_keys=$(jq -cS '[.Rules[].ID] | sort' <<<"$lifecycle")
+    if [[ "$DEPLOY_ENVIRONMENT" == prod ]]; then
+        jq -e '.Status == "Enabled"' <<<"$versioning" >/dev/null || die "Production storage versioning is not enabled"
+        [[ "$rule_keys" == '["archive-old-files","archive-old-versions","delete-incomplete-uploads","transition-to-glacier"]' ]] || die "Unexpected production storage lifecycle controls"
+        jq -e 'all(.Rules[]; .Status == "Enabled") and any(.Rules[]; .ID == "archive-old-files" and .Expiration.Days == 2555) and any(.Rules[]; .ID == "archive-old-versions" and .NoncurrentVersionExpiration.NoncurrentDays == 365 and ([.NoncurrentVersionTransitions[] | [.StorageClass,.NoncurrentDays]] | sort) == [["GLACIER",30]]) and any(.Rules[]; .ID == "delete-incomplete-uploads" and .AbortIncompleteMultipartUpload.DaysAfterInitiation == 1) and any(.Rules[]; .ID == "transition-to-glacier" and ([.Transitions[]|[.StorageClass,.Days]]|sort) == [["DEEP_ARCHIVE",365],["GLACIER",90]])' <<<"$lifecycle" >/dev/null || die "Production retention configuration differs from policy"
+    else
+        jq -e '.Status != "Enabled"' <<<"$versioning" >/dev/null || die "Development versioning differs from policy"
+        [[ "$rule_keys" == '["delete-incomplete-uploads","delete-test-data"]' ]] || die "Unexpected development storage lifecycle controls"
+        jq -e 'all(.Rules[]; .Status == "Enabled") and any(.Rules[]; .ID == "delete-test-data" and .Expiration.Days == 14) and any(.Rules[]; .ID == "delete-incomplete-uploads" and .AbortIncompleteMultipartUpload.DaysAfterInitiation == 1)' <<<"$lifecycle" >/dev/null || die "Development lifecycle differs from policy"
+    fi
+}
+
+apply_change_set() {
+    local arn="$1" plan template stack_id current bucket versioning lifecycle status
+    [[ "$arn" =~ ^arn:aws:cloudformation:${AWS_REGION}:${AWS_ACCOUNT_ID}:changeSet/[A-Za-z0-9-]+/[a-f0-9-]+$ ]] || die "Change-set ARN does not match account and Region"
+    plan=$(deploy_aws cloudformation describe-change-set --change-set-name "$arn" --stack-name "$DEPLOY_STACK_NAME" --output json) || die "Cannot read change set"
+    jq -e --arg arn "$arn" --arg name "$DEPLOY_STACK_NAME" --arg prefix "arn:aws:cloudformation:${AWS_REGION}:${AWS_ACCOUNT_ID}:stack/${DEPLOY_STACK_NAME}/" '
+        .ChangeSetId == $arn and .StackName == $name and (.StackId | startswith($prefix)) and .Status == "CREATE_COMPLETE" and .ExecutionStatus == "AVAILABLE" and
+        (.Changes | length > 0) and all(.Changes[]; .Type == "Resource" and (.ResourceChange.Action | IN("Add", "Modify")) and (.ResourceChange.Replacement // "False" | . == "False"))
+        and all(.Changes[]; .ResourceChange.ResourceType != "AWS::CloudFormation::Stack")
+    ' <<<"$plan" >/dev/null || die "Change set is stale, ambiguous or contains deletion/replacement; stop for independent review"
+    template=$(deploy_aws cloudformation get-template --stack-name "$DEPLOY_STACK_NAME" --change-set-name "$arn" --template-stage Original --output json) || die "Cannot read reviewed change set template"
+    [[ "$(jq -cS '.TemplateBody | if type == "string" then fromjson else . end' <<<"$template")" == "$(jq -cS . "$TEMPLATE")" ]] || die "Change set does not match prepared assembly"
+    stack_id=$(jq -er '.StackId' <<<"$plan")
+    current=$(deploy_aws cloudformation describe-stacks --stack-name "$stack_id" --output json) || die "Cannot inventory existing stack"
+    status=$(jq -er '.Stacks | if length == 1 then .[0].StackStatus else error("ambiguous") end' <<<"$current")
+    if [[ "$status" != REVIEW_IN_PROGRESS ]]; then
+        [[ "$status" == CREATE_COMPLETE || "$status" == UPDATE_COMPLETE || "$status" == UPDATE_ROLLBACK_COMPLETE || "$status" == IMPORT_COMPLETE ]] || die "Existing stack is not in a stable state"
+        bucket=$(storage_bucket_name) || die "Missing exact storage bucket in prepared template"
+        read_storage_policy "$bucket"
+        log_info "Existing storage versioning: $(jq -r '.Status // "Unversioned"' <<<"$versioning")"
+        log_info "Existing storage lifecycle rules: $(jq -r '.Rules | map(.ID) | join(", ")' <<<"$lifecycle")"
+        log_info "Review backup evidence before execution"
+        [[ "${DEPLOY_STORAGE_BACKUP_REVIEWED:-}" == "$arn" ]] || die "Set DEPLOY_STORAGE_BACKUP_REVIEWED to the exact change-set ARN after verifying backups and recovery"
+    fi
+    deploy_assert_identity
+    AWS_MAX_ATTEMPTS=1 deploy_aws cloudformation execute-change-set --change-set-name "$arn" --stack-name "$DEPLOY_STACK_NAME" || die "Change-set execution failed or is uncertain; reconcile provider state before retry"
+    if [[ "$status" == REVIEW_IN_PROGRESS ]]; then
+        deploy_aws cloudformation wait stack-create-complete --stack-name "$DEPLOY_STACK_NAME" || die "Stack creation did not complete; inspect provider state"
+    else
+        deploy_aws cloudformation wait stack-update-complete --stack-name "$DEPLOY_STACK_NAME" || die "Stack update did not complete; inspect provider state"
+    fi
+    log_info "AWS reports stack completion; mandatory readback must still pass before accepting the deployment"
+    verify_deployment
+}
+
+if [[ "$mode" == --prepare ]]; then
+    prepare_assembly
+    exit 0
+fi
+
+deploy_assert_identity
+if [[ "$mode" != --apply && "$mode" != --verify ]]; then
+    [[ -x "$CDK" ]] || die "Pinned CDK CLI is missing; run --prepare without operator credentials"
+fi
+if [[ "$mode" != --bootstrap ]]; then verify_assembly; fi
+cd "$INFRA_DIR"
+case "$mode" in
+    --diff|--dry-run) timeout 600 "$CDK" diff "$STACK_ID" --app "$ASSEMBLY" --no-change-set ;;
+    --plan)
+        [[ "$2" =~ ^[A-Za-z][A-Za-z0-9-]{0,127}$ ]] || die "Invalid change-set name"
+        timeout 600 "$CDK" deploy "$STACK_ID" --app "$ASSEMBLY" --method prepare-change-set --change-set-name "$2" --require-approval any-change
+        plan=$(deploy_aws cloudformation describe-change-set --stack-name "$DEPLOY_STACK_NAME" --change-set-name "$2" --query '{ChangeSetId:ChangeSetId,Status:Status,ExecutionStatus:ExecutionStatus,Changes:Changes}' --output json) || die "Cannot read staged change set"
+        jq . <<<"$plan"
+        jq -e '.Status == "CREATE_COMPLETE" and .ExecutionStatus == "AVAILABLE" and (.Changes|length > 0)' <<<"$plan" >/dev/null || die "No executable change set was verified; inspect provider state"
+        ;;
+    --apply) apply_change_set "$2" ;;
+    --verify) verify_deployment ;;
+    --bootstrap) timeout 600 "$CDK" bootstrap "aws://${AWS_ACCOUNT_ID}/${AWS_REGION}" ;;
+esac

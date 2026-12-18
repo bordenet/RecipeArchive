@@ -140,7 +140,7 @@ get_repo_root() {
     # Navigate up to find .git directory
     local current_dir="$script_dir"
     while [[ "$current_dir" != "/" ]]; do
-        if [[ -d "$current_dir/.git" ]]; then
+        if [[ -e "$current_dir/.git" ]]; then
             echo "$current_dir"
             return 0
         fi
@@ -148,6 +148,25 @@ get_repo_root() {
     done
 
     die "Could not find repository root (no .git directory found)"
+}
+
+# Load literal dotenv assignments for legacy non-release commands. Existing process
+# values take precedence; this never executes the file as shell code.
+load_env_file() {
+    local file="${1:-$(get_repo_root)/.env}" line key value
+    require_file "$file" "Create a local configuration from .env.example"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+        key="${BASH_REMATCH[2]}"
+        value="${BASH_REMATCH[3]}"
+        if [[ "$value" == \"*\" || "$value" == \'*\' ]]; then
+            value="${value:1:${#value}-2}"
+        fi
+        if [[ -z "${!key+x}" ]]; then
+            export "$key=$value"
+        fi
+    done < "$file"
 }
 
 ################################################################################

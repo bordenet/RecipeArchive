@@ -1,7 +1,9 @@
 {
-  "app": "npx ts-node --prefer-ts-exts bin/recipe-archive.ts",
+  "app": "node build/app.js",
   "watch": {
-    "include": ["**"],
+    "include": [
+      "**"
+    ],
     "exclude": [
       "README.md",
       "cdk*.json",

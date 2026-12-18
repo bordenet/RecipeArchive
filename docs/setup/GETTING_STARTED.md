@@ -1,118 +1,22 @@
 # Getting Started with RecipeArchive
 
-**Goal: Production deployment in 15 minutes**
+## Set up development
 
-This guide walks you through setting up RecipeArchive from scratch to a working production system.
+Clone the repository and install dependencies in a credentialless development environment. Create local configuration from `.env.example` for development. Keep AWS release credentials in an approved short-lived profile and runtime OpenAI credentials in AWS Secrets Manager.
 
-## Prerequisites
-
-- macOS (Intel or Apple Silicon)
-- AWS Account with admin access
-- OpenAI API key (for recipe normalization)
-- 15 minutes of focused time
-
-## Step 1: Clone and Configure (2 minutes)
-
-```bash
-# Clone repository
+```sh
 git clone https://github.com/bordenet/RecipeArchive
 cd RecipeArchive
-
-# Install dependencies
-npm install
-
-# Create environment file
+npm ci
 cp .env.example .env
+npm run test:deployment
 ```
 
-**Edit `.env` and set these required values:**
-```bash
-# AWS Credentials (from AWS Console → IAM → Security Credentials)
-AWS_REGION=us-west-2
-AWS_ACCOUNT_ID=YOUR_ACCOUNT_ID
+## Prepare AWS infrastructure and application releases
 
-# OpenAI (from https://platform.openai.com/api-keys)
-OPENAI_API_KEY=YOUR_OPENAI_KEY
+Follow the [AWS release workflow](../deployment/release-workflow.md) to configure account, Region, role, environment and resource identities. Build reviewed Lambda packages, prepare and inspect a CDK change set, and apply the exact approved change set. Review live data retention and backups before changes to existing infrastructure. Set public Cognito, API, and web identifiers from verified provider outputs.
 
-# Cognito (will be populated after AWS deployment)
-COGNITO_USER_POOL_ID=TBD
-COGNITO_APP_CLIENT_ID=TBD
-```
-
-## Step 2: Deploy AWS Infrastructure (8 minutes)
-
-```bash
-# Automated AWS setup
-./scripts/aws/deploy-infrastructure.sh
-
-# This script will:
-# 1. Verify AWS credentials and region
-# 2. Deploy CDK infrastructure (Lambda, S3, Cognito, API Gateway)
-# 3. Update .env with Cognito credentials
-# 4. Configure browser extensions with your AWS resources
-```
-
-**Expected output:**
-```
-✓ AWS credentials validated
-✓ CDK bootstrap complete
-✓ RecipeArchive-Backend deployed
-✓ Cognito User Pool created: us-west-2_XXXXX
-✓ .env updated with Cognito credentials
-✓ Extensions configured for your AWS account
-```
-
-## Step 3: Create First User (1 minute)
-
-```bash
-# Create admin user in Cognito
-aws cognito-idp admin-create-user \
-  --user-pool-id $(grep COGNITO_USER_POOL_ID .env | cut -d '=' -f2) \
-  --username admin@example.com \
-  --user-attributes Name=email,Value=admin@example.com \
-  --message-action SUPPRESS
-
-# Set permanent password
-aws cognito-idp admin-set-user-password \
-  --user-pool-id $(grep COGNITO_USER_POOL_ID .env | cut -d '=' -f2) \
-  --username admin@example.com \
-  --password YOUR_SECURE_PASSWORD \
-  --permanent
-```
-
-## Step 4: Deploy Web Application (3 minutes)
-
-```bash
-# Build and deploy Flutter web app
-./scripts/web/deploy.sh
-
-# This deploys to S3 + CloudFront
-# CloudFront URL will be shown in output
-```
-
-**Expected output:**
-```
-✓ Flutter build complete
-✓ Uploaded to S3: recipe-web-XXXXX
-✓ CloudFront invalidation created
-✓ Web app deployed: https://xxxxxxxxxxx.cloudfront.net
-```
-
-## Step 5: Verify Installation (1 minute)
-
-```bash
-# Run comprehensive validation
-./validate-monorepo.sh --all
-
-# Expected: All 17 validation modules pass
-```
-
-**Test in browser:**
-1. Open CloudFront URL from Step 4
-2. Sign in with credentials from Step 3
-3. Navigate to Extensions page
-4. Install browser extension (Chrome or Safari)
-5. Capture your first recipe from a supported site
+Use the authorized Cognito administrator to create the initial user through the provider's approved account setup flow. Use a clean reviewed web build and promote its digest. Exercise the authenticated and denied read-only routes, installed revision and browser journey before accepting the deployment.
 
 ## Next Steps
 

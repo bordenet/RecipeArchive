@@ -154,24 +154,9 @@ Invitations, shared collections, per-tenant Cognito auth, encrypted S3 storage
 
 **Complete setup guide:** [docs/setup/GETTING_STARTED.md](docs/setup/GETTING_STARTED.md)
 
-```bash
-# 1. Clone and install
-git clone https://github.com/bordenet/RecipeArchive
-cd RecipeArchive && npm install
+Clone the repository and install reviewed dependencies in your development environment. Use the [AWS release workflow](docs/deployment/release-workflow.md) to configure an exact deployment target, prepare and review infrastructure, and promote reviewed application artifacts.
 
-# 2. Deploy AWS infrastructure
-./scripts/aws/deploy-infrastructure.sh
-
-# 3. Deploy web application
-./scripts/web/deploy.sh
-
-# 4. Validate installation
-./validate-monorepo.sh --all
-```
-
-**Prerequisites:** macOS, AWS account, OpenAI API key
-
-**Estimated Cost:** $4-7/month for personal use (AWS Free Tier available)
+**Prerequisites:** macOS, AWS account, OpenAI API key provisioned in Secrets Manager.
 
 ## Development
 
@@ -201,8 +186,9 @@ cd aws-backend/functions/local-server && go test -cover -v
 
 ```bash
 # Deployment
-./scripts/web/deploy.sh           # Deploy web app
-./scripts/aws/lambda.sh --all     # Deploy all Lambda functions (10 functions)
+./scripts/web/deploy.sh --help    # Build and promote a reviewed web release
+./scripts/aws/lambda.sh --help    # Plan, check, promote or roll back Lambda code
+npm run test:deployment          # Credentialless deployment regressions
 
 # Mobile Development
 ./scripts/ios/build.sh --dev --run              # iOS development build
@@ -212,12 +198,7 @@ cd aws-backend/functions/local-server && go test -cover -v
 
 ### Lambda Deployment Notes
 
-The deployment script skips three development tools that are not deployed to AWS:
-- `local-server` - Local development HTTP server for testing
-- `s3-manager` - CLI utility for S3 operations
-- `test-tools` - Testing and validation utilities
-
-These warnings are expected and can be safely ignored. All 10 Lambda functions deploy successfully.
+The release builder explicitly lists the supported deployable functions. Review the target map and package manifests before promotion. Historical stack resources with missing source require reviewed compatible artifacts before infrastructure synthesis. See the [deployment workflow](docs/deployment/release-workflow.md).
 
 **Complete command reference:** [COMMANDS.md](COMMANDS.md)
 
@@ -225,7 +206,7 @@ These warnings are expected and can be safely ignored. All 10 Lambda functions d
 
 | Category | Document | Purpose |
 |----------|----------|---------|
-| **Setup** | [Getting Started](docs/setup/GETTING_STARTED.md) | 15-minute production deployment |
+| **Setup** | [Getting Started](docs/setup/GETTING_STARTED.md) | AWS setup and reviewed releases |
 | **Development** | [Contributing Guide](CONTRIBUTING.md) | Conventions and best practices |
 | **Reference** | [Command Reference](COMMANDS.md) | Quick command lookup |
 | **Testing** | [E2E Parser Testing](docs/testing/e2e-parser-testing.md) | Automated parser validation |

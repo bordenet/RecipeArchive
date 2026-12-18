@@ -12,10 +12,17 @@ import * as snsSubscriptions from "aws-cdk-lib/aws-sns-subscriptions";
 import * as budgets from "aws-cdk-lib/aws-budgets";
 import * as sqs from "aws-cdk-lib/aws-sqs";
 import * as lambdaEventSources from "aws-cdk-lib/aws-lambda-event-sources";
+import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
+import * as path from "path";
+import * as fs from "fs";
+import * as crypto from "crypto";
+import { canonicalEnvironment } from "./environment";
 
 export interface RecipeArchiveStackProps extends cdk.StackProps {
   environment: string;
   adminEmail: string;
+  openAISecretArn: string;
+  artifactDirectory: string;
 }
 
 export class RecipeArchiveStack extends cdk.Stack {
@@ -29,6 +36,9 @@ export class RecipeArchiveStack extends cdk.Stack {
 
   // Shared resources for singleton pattern
   private readonly lambdaRole: iam.Role;
+  private readonly normalizerRole: iam.Role;
+  private readonly openAISecretArn: string;
+  private readonly artifactDirectory: string;
   private readonly recipeNormalizationQueue: sqs.Queue;
   private readonly stackEnvironment: string;
 
@@ -49,6 +59,17 @@ export class RecipeArchiveStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: RecipeArchiveStackProps) {
     super(scope, id, props);
+
+    const production = canonicalEnvironment(props.environment) === "prod";
+    const secretPrefix = `arn:aws:secretsmanager:${this.region}:${this.account}:secret:`;
+    // Explicit account and Region are required before synthesis. Secret resource IDs
+    // must be complete ARNs in the selected account, not wildcards or raw values.
+    if (!props.openAISecretArn.startsWith(secretPrefix) ||
+        !/:[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}$/.test(props.openAISecretArn)) {
+      throw new Error("OpenAI secret must be a complete ARN in the deployment account and Region");
+    }
+    this.openAISecretArn = props.openAISecretArn;
+    this.artifactDirectory = props.artifactDirectory;
 
     // Store environment for singleton methods
     this.stackEnvironment = props.environment;
@@ -86,7 +107,7 @@ export class RecipeArchiveStack extends cdk.Stack {
       },
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
       removalPolicy:
-        props.environment === "prod"
+        production
           ? cdk.RemovalPolicy.RETAIN
           : cdk.RemovalPolicy.DESTROY,
     });
@@ -134,14 +155,14 @@ export class RecipeArchiveStack extends cdk.Stack {
         blockPublicPolicy: false, // Allow bucket policies
         restrictPublicBuckets: false, // Allow public read access via bucket policy
       }),
-      versioned: props.environment === "prod",
+      versioned: production,
       lifecycleRules: [
         {
           id: "delete-incomplete-uploads",
           abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
         },
         // Environment-specific retention policies
-        ...(props.environment === "prod"
+        ...(production
           ? [
               {
                 id: "transition-to-glacier",
@@ -181,7 +202,7 @@ export class RecipeArchiveStack extends cdk.Stack {
             ]),
       ],
       removalPolicy:
-        props.environment === "prod"
+        production
           ? cdk.RemovalPolicy.RETAIN
           : cdk.RemovalPolicy.DESTROY,
     });
@@ -206,7 +227,7 @@ export class RecipeArchiveStack extends cdk.Stack {
       lifecycleRules: [
         {
           id: "delete-temp-files",
-          expiration: cdk.Duration.days(props.environment === "prod" ? 7 : 1),
+          expiration: cdk.Duration.days(production ? 7 : 1),
           abortIncompleteMultipartUploadAfter: cdk.Duration.days(1), // Fixed: use days instead of hours
         },
       ],
@@ -298,6 +319,19 @@ export class RecipeArchiveStack extends cdk.Stack {
         }),
       },
     });
+
+    const secret = secretsmanager.Secret.fromSecretCompleteArn(this, "OpenAISecret", this.openAISecretArn);
+    this.normalizerRole = new iam.Role(this, "NormalizerSecretRole", {
+      assumedBy: new iam.ServicePrincipal("lambda.amazonaws.com"),
+      managedPolicies: [iam.ManagedPolicy.fromAwsManagedPolicyName("service-role/AWSLambdaBasicExecutionRole")],
+    });
+    secret.grantRead(this.normalizerRole);
+    this.storageBucket.grantReadWrite(this.normalizerRole);
+    this.normalizerRole.addToPolicy(new iam.PolicyStatement({
+      actions: ["cloudwatch:PutMetricData"],
+      resources: ["*"],
+      conditions: { StringEquals: { "cloudwatch:namespace": "RecipeArchive/Normalizer" } },
+    }));
 
     // API Gateway with DDoS Protection
     this.api = new apigateway.RestApi(this, "RecipeArchiveAPI", {
@@ -869,6 +903,24 @@ export class RecipeArchiveStack extends cdk.Stack {
   }
 
   // Singleton getters for Lambda functions
+  private packageCode(component: string): lambda.Code {
+    const archive = path.join(this.artifactDirectory, `${component}-package.zip`);
+    const manifestPath = path.join(this.artifactDirectory, `${component}-package.json`);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    if (!fs.lstatSync(archive).isFile() || !fs.lstatSync(manifestPath).isFile()) {
+      throw new Error(`Reviewed artifact must be a regular file: ${component}`);
+    }
+    const bytes = fs.readFileSync(archive);
+    const digest = crypto.createHash("sha256").update(bytes).digest();
+    if (manifest.schema !== 1 || manifest.component !== component || manifest.architecture !== "x86_64" ||
+        !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(manifest.source_commit) || typeof manifest.go_version !== "string" || !manifest.go_version ||
+        manifest.size !== bytes.length || manifest.sha256 !== digest.toString("hex") ||
+        manifest.code_sha256 !== digest.toString("base64")) {
+      throw new Error(`Reviewed artifact manifest mismatch: ${component}`);
+    }
+    return lambda.Code.fromAsset(archive);
+  }
+
   public getHealthFunction(): lambda.Function {
     if (!this._healthFunction) {
       const logGroup = new logs.LogGroup(this, "HealthFunctionLogGroup", {
@@ -879,7 +931,7 @@ export class RecipeArchiveStack extends cdk.Stack {
       this._healthFunction = new lambda.Function(this, "HealthFunction", {
         runtime: lambda.Runtime.PROVIDED_AL2023,
         handler: "bootstrap",
-        code: lambda.Code.fromAsset("../functions/dist/health-package"),
+        code: this.packageCode("health"),
         timeout: cdk.Duration.seconds(10),
         memorySize: 128, // Minimal memory for Free Tier optimization
         reservedConcurrentExecutions: 2, // Low-frequency function
@@ -908,7 +960,7 @@ export class RecipeArchiveStack extends cdk.Stack {
       this._recipesFunction = new lambda.Function(this, "RecipesFunction", {
         runtime: lambda.Runtime.PROVIDED_AL2023,
         handler: "bootstrap",
-        code: lambda.Code.fromAsset("../functions/dist/recipes-package"),
+        code: this.packageCode("recipes"),
         timeout: cdk.Duration.seconds(15),
         memorySize: 256, // More memory for CRUD operations
         reservedConcurrentExecutions: 10, // High-frequency function (CRUD + search)
@@ -920,8 +972,8 @@ export class RecipeArchiveStack extends cdk.Stack {
           S3_TEMP_BUCKET: this.tempBucket.bucketName,
           S3_FAILED_PARSING_BUCKET: this.failedParsingBucket.bucketName,
           COGNITO_USER_POOL_ID: this.userPool.userPoolId,
-          // Use the deployed API Gateway URL instead of a hard-coded value
-          API_GATEWAY_URL: this.api.url,
+          // Avoid a cycle from Lambda through Stage/Deployment back to its API integration.
+          API_GATEWAY_URL: `https://${this.api.restApiId}.execute-api.${this.region}.${this.urlSuffix}/prod/`,
           NORMALIZATION_QUEUE_URL: this.recipeNormalizationQueue.queueUrl,
         },
         role: this.lambdaRole,
@@ -943,7 +995,7 @@ export class RecipeArchiveStack extends cdk.Stack {
         {
           runtime: lambda.Runtime.PROVIDED_AL2023,
           handler: "bootstrap",
-          code: lambda.Code.fromAsset("../functions/dist/diagnostics-package"),
+          code: this.packageCode("diagnostics"),
           timeout: cdk.Duration.seconds(15),
           memorySize: 128, // Optimized: low-frequency diagnostic operations
           reservedConcurrentExecutions: 5, // Medium-frequency function
@@ -974,7 +1026,7 @@ export class RecipeArchiveStack extends cdk.Stack {
         {
           runtime: lambda.Runtime.PROVIDED_AL2023,
           handler: "bootstrap",
-          code: lambda.Code.fromAsset("../functions/dist/image-upload-package"),
+          code: this.packageCode("image-upload"),
           timeout: cdk.Duration.seconds(30), // More time for image processing
           memorySize: 128, // Optimized: usage shows ~33MB, reduced from 512MB
           reservedConcurrentExecutions: 5, // Medium-frequency function
@@ -1005,9 +1057,7 @@ export class RecipeArchiveStack extends cdk.Stack {
         {
           runtime: lambda.Runtime.PROVIDED_AL2023,
           handler: "bootstrap",
-          code: lambda.Code.fromAsset(
-            "../functions/dist/flutter-console-diagnostics-package"
-          ),
+          code: this.packageCode("flutter-console-diagnostics"),
           timeout: cdk.Duration.seconds(15),
           memorySize: 128, // Optimized: low-frequency diagnostic uploads
           reservedConcurrentExecutions: 3, // Low-frequency function
@@ -1037,9 +1087,7 @@ export class RecipeArchiveStack extends cdk.Stack {
         {
           runtime: lambda.Runtime.PROVIDED_AL2023,
           handler: "bootstrap",
-          code: lambda.Code.fromAsset(
-            "../functions/dist/content-normalizer-package"
-          ),
+          code: this.packageCode("content-normalizer"),
           timeout: cdk.Duration.seconds(30), // Longer timeout for OpenAI API calls
           memorySize: 128, // Optimized: usage shows ~33MB, reduced from 512MB
           reservedConcurrentExecutions: 5, // Medium-frequency function
@@ -1048,9 +1096,9 @@ export class RecipeArchiveStack extends cdk.Stack {
             ENVIRONMENT: this.stackEnvironment,
             REGION: this.region,
             COGNITO_USER_POOL_ID: this.userPool.userPoolId,
-            OPENAI_API_KEY: process.env.OPENAI_API_KEY || "", // Read from environment
+            OPENAI_SECRET_ARN: this.openAISecretArn,
           },
-          role: this.lambdaRole,
+          role: this.normalizerRole,
         }
       );
     }
@@ -1070,9 +1118,7 @@ export class RecipeArchiveStack extends cdk.Stack {
         {
           runtime: lambda.Runtime.PROVIDED_AL2023,
           handler: "bootstrap",
-          code: lambda.Code.fromAsset(
-            "../functions/dist/background-normalizer-package"
-          ),
+          code: this.packageCode("background-normalizer"),
           timeout: cdk.Duration.seconds(45), // Longer timeout for OpenAI processing
           memorySize: 128, // Optimized: usage shows ~33MB, reduced from 512MB
           reservedConcurrentExecutions: 5, // Background queue processing
@@ -1081,9 +1127,9 @@ export class RecipeArchiveStack extends cdk.Stack {
             ENVIRONMENT: this.stackEnvironment,
             REGION: this.region,
             S3_STORAGE_BUCKET: this.storageBucket.bucketName,
-            OPENAI_API_KEY: process.env.OPENAI_API_KEY || "",
+            OPENAI_SECRET_ARN: this.openAISecretArn,
           },
-          role: this.lambdaRole,
+          role: this.normalizerRole,
         }
       );
       // Connect SQS queue to background normalizer Lambda
@@ -1110,9 +1156,7 @@ export class RecipeArchiveStack extends cdk.Stack {
         {
           runtime: lambda.Runtime.PROVIDED_AL2023,
           handler: "bootstrap",
-          code: lambda.Code.fromAsset(
-            "../functions/dist/diagnostic-processor-package"
-          ),
+          code: this.packageCode("diagnostic-processor"),
           timeout: cdk.Duration.seconds(60), // Longer timeout for S3 analysis
           memorySize: 1024, // More memory for processing diagnostic data
           reservedConcurrentExecutions: 2, // Low-frequency function
@@ -1143,9 +1187,7 @@ export class RecipeArchiveStack extends cdk.Stack {
         {
           runtime: lambda.Runtime.PROVIDED_AL2023,
           handler: "bootstrap",
-          code: lambda.Code.fromAsset(
-            "../functions/dist/invitation-manager-package"
-          ),
+          code: this.packageCode("invitation-manager-s3"),
           timeout: cdk.Duration.seconds(15),
           memorySize: 128, // Optimized: low-frequency admin operations
           reservedConcurrentExecutions: 3, // Low-frequency function
@@ -1176,9 +1218,7 @@ export class RecipeArchiveStack extends cdk.Stack {
         {
           runtime: lambda.Runtime.PROVIDED_AL2023,
           handler: "bootstrap",
-          code: lambda.Code.fromAsset(
-            "../functions/dist/registration-handler-package"
-          ),
+          code: this.packageCode("registration-handler"),
           timeout: cdk.Duration.seconds(15),
           memorySize: 128, // Optimized: low-frequency registration operations
           reservedConcurrentExecutions: 3, // Low-frequency function
@@ -1209,9 +1249,7 @@ export class RecipeArchiveStack extends cdk.Stack {
         {
           runtime: lambda.Runtime.PROVIDED_AL2023,
           handler: "bootstrap",
-          code: lambda.Code.fromAsset(
-            "../functions/dist/analytics-aggregator-package"
-          ),
+          code: this.packageCode("analytics-aggregator"),
           timeout: cdk.Duration.seconds(15),
           memorySize: 128, // Optimized: simple S3 read/write operations
           reservedConcurrentExecutions: 5, // Medium-frequency function
@@ -1242,7 +1280,7 @@ export class RecipeArchiveStack extends cdk.Stack {
         {
           runtime: lambda.Runtime.PROVIDED_AL2023,
           handler: "bootstrap",
-          code: lambda.Code.fromAsset("../functions/dist/backup-package"),
+          code: this.packageCode("backup"),
           timeout: cdk.Duration.seconds(60), // Backup operations may take time
           memorySize: 256, // Higher memory for ZIP compression
           reservedConcurrentExecutions: 3, // Low-frequency user-initiated function
@@ -1273,9 +1311,7 @@ export class RecipeArchiveStack extends cdk.Stack {
         {
           runtime: lambda.Runtime.PROVIDED_AL2023,
           handler: "bootstrap",
-          code: lambda.Code.fromAsset(
-            "../functions/dist/diagnostics-mobile-share-package"
-          ),
+          code: this.packageCode("diagnostics-mobile-share"),
           timeout: cdk.Duration.seconds(10),
           memorySize: 128, // Simple telemetry collection
           reservedConcurrentExecutions: 5, // Medium-frequency diagnostic function

@@ -14,6 +14,8 @@ import (
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
+
+	"recipe-archive/normalizersecrets"
 )
 
 var logger *slog.Logger
@@ -226,9 +228,9 @@ func handler(ctx context.Context, request events.APIGatewayProxyRequest) (events
 }
 
 func normalizeWithOpenAI(ctx context.Context, recipe RecipeData, pageHtml string) (*NormalizationResponse, error) {
-	openaiApiKey := os.Getenv("OPENAI_API_KEY")
-	if openaiApiKey == "" {
-		return nil, fmt.Errorf("OPENAI_API_KEY environment variable not set")
+	openaiApiKey, err := normalizersecrets.OpenAIKey(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	// Two-stage approach for better reliability and faster processing

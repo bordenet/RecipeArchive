@@ -1,3 +1,4 @@
+import { canonicalEnvironment } from "./environment";
 import * as cdk from "aws-cdk-lib";
 import { Construct } from "constructs";
 import * as lambda from "aws-cdk-lib/aws-lambda";
@@ -22,6 +23,7 @@ export class RecipeArchiveApiStack extends cdk.Stack {
 
   constructor(scope: Construct, id: string, props: RecipeArchiveApiStackProps) {
     super(scope, id, props);
+    canonicalEnvironment(props.environment);
 
     // Import existing Cognito User Pool
     const userPool = cognito.UserPool.fromUserPoolId(

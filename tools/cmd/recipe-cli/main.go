@@ -340,35 +340,6 @@ var deployCmd = &cobra.Command{
 	Long:  "Deploy Recipe Archive infrastructure to AWS and other platforms",
 }
 
-var deployAwsCmd = &cobra.Command{
-	Use:   "aws [environment]",
-	Short: "Deploy to AWS",
-	Long: `Deploy Recipe Archive infrastructure to AWS.
-	
-Supported environments: dev, staging, prod
-Default environment: dev
-
-Examples:
-  recipe-cli deploy aws
-  recipe-cli deploy aws staging
-  recipe-cli deploy aws prod`,
-	Args: cobra.MaximumNArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
-		environment := "dev"
-		if len(args) > 0 {
-			environment = args[0]
-		}
-
-		fmt.Printf("🚀 Deploying Recipe Archive Infrastructure to AWS (%s)\n", environment)
-		fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-
-		err := deployToAws(environment)
-		if err != nil {
-			logrus.Fatalf("AWS deployment failed: %v", err)
-		}
-	},
-}
-
 func init() {
 	rootCmd.AddCommand(extractCmd)
 	rootCmd.AddCommand(authCmd)
@@ -985,84 +956,6 @@ func initializeProject() error {
 
 	fmt.Println("\n🔧 Project initialization checks complete")
 	fmt.Println("📝 Run 'recipe-cli dev start' to start development services")
-
-	return nil
-}
-
-// deployToAws deploys the infrastructure to AWS
-func deployToAws(environment string) error {
-	fmt.Printf("📋 Environment: %s\n", environment)
-
-	// Validate environment
-	validEnvs := []string{"dev", "staging", "prod"}
-	valid := false
-	for _, env := range validEnvs {
-		if environment == env {
-			valid = true
-			break
-		}
-	}
-
-	if !valid {
-		return fmt.Errorf("invalid environment '%s'. Valid options: %v", environment, validEnvs)
-	}
-
-	projectRoot, err := findProjectRoot()
-	if err != nil {
-		return fmt.Errorf("failed to find project root: %w", err)
-	}
-
-	// Cost safety check for production
-	if environment == "prod" {
-		fmt.Println("⚠️  Production deployment detected!")
-		fmt.Println("   Budget: $50/month (increased for production workloads)")
-		fmt.Print("   Type 'yes' to continue with production deployment: ")
-
-		var response string
-		fmt.Scanln(&response)
-		if response != "yes" {
-			return fmt.Errorf("production deployment cancelled")
-		}
-	}
-
-	fmt.Println("\n🔍 Pre-deployment validation...")
-
-	// Check AWS CLI
-	if err := checkAwsCli(); err != nil {
-		return fmt.Errorf("AWS CLI validation failed: %w", err)
-	}
-
-	// Check CDK
-	if err := checkAwsCdk(); err != nil {
-		return fmt.Errorf("AWS CDK validation failed: %w", err)
-	}
-
-	// Build Go functions
-	fmt.Println("\n🏗️  Building Go functions...")
-	functionsDir := filepath.Join(projectRoot, "aws-backend/functions")
-	buildCmd := exec.Command("make", "build")
-	buildCmd.Dir = functionsDir
-
-	if output, err := buildCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to build Go functions: %w\nOutput: %s", err, string(output))
-	}
-	fmt.Println("✅ Go functions built successfully")
-
-	// Deploy infrastructure
-	fmt.Println("\n🚀 Deploying AWS infrastructure...")
-	infraDir := filepath.Join(projectRoot, "aws-backend/infrastructure")
-
-	deployCmd := exec.Command("npm", "run", "deploy", "--", "--context", "environment="+environment)
-	deployCmd.Dir = infraDir
-	deployCmd.Stdout = os.Stdout
-	deployCmd.Stderr = os.Stderr
-
-	if err := deployCmd.Run(); err != nil {
-		return fmt.Errorf("CDK deployment failed: %w", err)
-	}
-
-	fmt.Println("\n🎉 AWS deployment completed successfully!")
-	fmt.Printf("✅ Environment '%s' is now deployed and ready\n", environment)
 
 	return nil
 }

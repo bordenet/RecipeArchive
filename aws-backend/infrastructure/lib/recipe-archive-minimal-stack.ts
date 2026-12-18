@@ -1,3 +1,4 @@
+import { canonicalEnvironment } from "./environment";
 import * as cdk from "aws-cdk-lib";
 import { Construct } from "constructs";
 import * as cognito from "aws-cdk-lib/aws-cognito";
@@ -38,6 +39,7 @@ export class RecipeArchiveMinimalStack extends cdk.Stack {
     props: RecipeArchiveMinimalStackProps
   ) {
     super(scope, id, props);
+    const production = canonicalEnvironment(props.environment) === "prod";
 
     // Generate secure random suffix for all resources
     const secureId = crypto.randomBytes(8).toString("hex");
@@ -127,14 +129,14 @@ export class RecipeArchiveMinimalStack extends cdk.Stack {
         blockPublicPolicy: false, // Allow bucket policies
         restrictPublicBuckets: false, // Allow public read access via bucket policy
       }),
-      versioned: props.environment === "prod",
+      versioned: production,
       lifecycleRules: [
         {
           id: "delete-incomplete-uploads",
           abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
         },
         // Environment-specific retention policies
-        ...(props.environment === "prod"
+        ...(production
           ? [
               {
                 id: "archive-old-files",
@@ -155,7 +157,7 @@ export class RecipeArchiveMinimalStack extends cdk.Stack {
             ]),
       ],
       removalPolicy:
-        props.environment === "prod"
+        production
           ? cdk.RemovalPolicy.RETAIN
           : cdk.RemovalPolicy.DESTROY,
     });
@@ -191,7 +193,7 @@ export class RecipeArchiveMinimalStack extends cdk.Stack {
       lifecycleRules: [
         {
           id: "delete-temp-files",
-          expiration: cdk.Duration.days(props.environment === "prod" ? 7 : 1),
+          expiration: cdk.Duration.days(production ? 7 : 1),
           abortIncompleteMultipartUploadAfter: cdk.Duration.days(1),
         },
       ],
