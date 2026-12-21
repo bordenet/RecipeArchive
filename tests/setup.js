@@ -11,9 +11,8 @@ if (!global.TextDecoder) {
   global.TextDecoder = TextDecoder;
 }
 
-// Web Platform globals polyfill — jsdom 30's bundled undici references these
-// at module-load time (webidl type assertions), but jest-environment-jsdom
-// doesn't carry them over from real Node globals by default.
+// APIs used by jsdom and undici when tests create a separate JSDOM instance
+// inside Jest's browser environment.
 const {
   ReadableStream,
   WritableStream,
@@ -21,17 +20,20 @@ const {
 } = require("node:stream/web");
 const { Blob, File } = require("node:buffer");
 const { MessagePort } = require("node:worker_threads");
+const { setImmediate, clearImmediate } = require("node:timers");
 
-const webPlatformGlobals = {
+const jsdomGlobals = {
   ReadableStream,
   WritableStream,
   TransformStream,
   Blob,
   File,
   MessagePort,
+  setImmediate,
+  clearImmediate,
 };
 
-for (const [name, impl] of Object.entries(webPlatformGlobals)) {
+for (const [name, impl] of Object.entries(jsdomGlobals)) {
   if (!global[name]) {
     global[name] = impl;
   }
